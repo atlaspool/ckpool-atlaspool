@@ -116,6 +116,26 @@ static int fill_tip(BlockRef::Reader ref, mining_tip *out)
 	return 0;
 }
 
+static bool is_bitcoind_ready(const std::string &socket_path)
+{
+	struct stat st;
+	if (stat(socket_path.c_str(), &st) != 0)
+		return false;
+	/* Bitcoin Core deletes .cookie at the very start of shutdown. If it is
+	 * gone, bitcoind is stopping/stopped, so ckpool must NOT connect and
+	 * block the IPC server-thread drain (otherwise a 2-min systemd stop
+	 * timeout + SIGKILL). ATLASPOOL: adapted from a patch shared by mutatrum. */
+	std::string cookie_path;
+	size_t last_slash = socket_path.find_last_of('/');
+	if (last_slash != std::string::npos)
+		cookie_path = socket_path.substr(0, last_slash) + "/.cookie";
+	else
+		cookie_path = ".cookie";
+	if (stat(cookie_path.c_str(), &st) != 0)
+		return false;
+	return true;
+}
+
 class MiningIpc {
 public:
 	explicit MiningIpc(std::string socket_path) : socket_path_(std::move(socket_path)) {}
@@ -131,8 +151,7 @@ public:
 		if (connected_.load())
 			return true;
 
-		struct stat st;
-		if (stat(socket_path_.c_str(), &st) != 0)
+		if (!is_bitcoind_ready(socket_path_))
 			return false;
 
 		try {
@@ -165,7 +184,7 @@ public:
 			have_threads_ = true;
 			connected_.store(true);
 		} catch (const kj::Exception &e) {
-			client_.reset();
+			teardown();
 			return false;
 		}
 
@@ -420,9 +439,14 @@ private:
 
 		while (!stop_.load()) {
 			try {
-				struct stat st;
-				if (stat(socket_path_.c_str(), &st) != 0)
-					throw std::runtime_error("socket absent");
+				if (!is_bitcoind_ready(socket_path_)) {
+					connected_.store(false);
+					have_mining_.store(false);
+					signal_started(signalled);
+					auto &rtimer = io.provider->getTimer();
+					rtimer.afterDelay(1 * kj::SECONDS).wait(ws);
+					continue;
+				}
 
 				/* Fresh transport for this attempt. conn is declared
 				 * before client so it outlives the TwoPartyClient that

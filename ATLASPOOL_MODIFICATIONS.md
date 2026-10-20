@@ -49,7 +49,7 @@ branch.
 
 ---
 
-## Modifications on this branch (5)
+## Modifications on this branch (6)
 
 | # | Modification | Files |
 |---|---|---|
@@ -58,9 +58,10 @@ branch.
 | 3 | User Agent Tracking (incl. Jan 2026 update-on-every-connection fix) | `src/stratifier.c` |
 | 4 | Default Donation Address | `src/ckpool.c` |
 | 5 | IPC mining stubs regenerated for Core v32 (`submitSolution @10`) | `ipc/mining/mining.capnp` (+ regenerated `*.capnp.c++`/`.h`), `ipc/mining/mining_ipc.cpp` |
+| 6 | IPC clean-shutdown fix — don't reconnect while bitcoind is stopping (`is_bitcoind_ready`) | `ipc/mining/mining_ipc.cpp` |
 
-Items 1-4 are marked with an `ATLASPOOL:` comment (`git grep ATLASPOOL`). Item 5 is an
-IPC-compatibility fix (schema regen), described below.
+Items 1-4 are marked with an `ATLASPOOL:` comment (`git grep ATLASPOOL`). Items 5 and 6 are
+IPC fixes (schema regen; shutdown/reconnect), described below.
 
 ### 5. IPC mining stubs regenerated for Core v32 (`submitSolution @10`)
 
@@ -233,6 +234,38 @@ address:
 ckpool.donaddress = "bc1q4mtk3hsnlfhh8475krdnf4hec86ue43eckywft";
 ```
 Testnet/regtest donation addresses are left at upstream defaults.
+
+---
+
+### 6. IPC clean-shutdown fix — don't reconnect while bitcoind is stopping (`is_bitcoind_ready`)
+
+**Credit:** patch shared by **mutatrum**; adapted by AtlasPool onto this branch.
+
+**Problem (observed on a Core v32 IPC node):** ckpool's IPC service thread reconnects
+forever — on any drop it re-`stat()`s the socket and reconnects. During a `bitcoind`
+**shutdown**, Core finishes its own shutdown work in about a second, but ckpool keeps
+reconnecting to the draining multiprocess IPC server, which prevents the `bitcoin-node`
+process from fully exiting. systemd then waits out its `TimeoutStopSec` (2 min) and
+SIGKILLs the process. Net effect: every `systemctl stop bitcoin-node` took a hard **2
+minutes and ended in a SIGKILL** (`Result=timeout`, `ExecMainStatus=9`) instead of a
+clean exit.
+
+**Fix:** add `is_bitcoind_ready(socket_path)`, which checks that **both** the IPC socket
+**and** the datadir `.cookie` file exist before (re)connecting. Bitcoin Core deletes
+`.cookie` at the very start of shutdown, so once it is gone ckpool treats the node as
+stopping and does **not** connect — letting the IPC server thread drain and the process
+exit cleanly. Applied at both connect points (`connect()` and the background reconnect
+loop); the reconnect loop now waits 1s and retries instead of connecting during drain,
+and a failed `connect()` now calls `teardown()` (full cleanup) rather than a bare
+`client_.reset()`.
+
+**Measured (Core v32 + this ckpool):** `systemctl stop bitcoin-node` went from **2:00 /
+SIGKILL / `failed`** → **~3-5s / clean exit / `Result=success`** with ckpool actively
+running. Confirmed via debug.log that no `IPC server: socket connected` lines appear
+after `Shutdown in progress`.
+
+**File:** `ipc/mining/mining_ipc.cpp` (the `is_bitcoind_ready()` helper + the two gate
+sites + the `teardown()` on connect failure). No schema/ABI change.
 
 ---
 
