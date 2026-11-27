@@ -1719,7 +1719,11 @@ static workbase_t *build_ipc_workbase(void)
 	    !strcmp(sdata->current_workbase->prevhash, wb->prevhash))
 		wb->mintime = sdata->current_workbase->mintime;
 	ck_runlock(&sdata->workbase_lock);
-	if (!wb->mintime) {
+	/* ATLASPOOL: wb->mintime is consumed only by SV2 custom jobs
+	 * (stratifier_sv2_custom_tip). Skip the synchronous getblockheader RPC
+	 * on the new-tip critical path unless an SV2 listener is configured.
+	 * Upstream b4283f22 does it unconditionally. */
+	if (!wb->mintime && (ckpool.sv2urls || ckpool.sv2jdurls)) {
 		char parent[65];
 
 		__bin2hex(parent, rev, 32);
