@@ -18,12 +18,13 @@
 
 void generator_add_send(yyjson_mut_doc *doc);
 struct genwork *generator_getbase(void);
+uint32_t generator_get_block_mintime(const char *hash);
 int generator_getbest(char *hash);
 bool generator_alive(void);
 bool generator_checkaddr(const char *addr, bool *script, bool *segwit);
 char *generator_checktxn(const char *txn);
 char *generator_get_txn(const char *hash);
-bool generator_submitblock(const char *buf);
+int generator_submitblock(const char *buf);
 void generator_preciousblock(const char *hash);
 bool generator_get_blockhash(int height, char *hash);
 void *generator(void *arg);

@@ -7,6 +7,7 @@
 
 #include "config.h"
 #include <stdio.h>
+#include <fenv.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -18,6 +19,7 @@
 #include "sv2_jd.h"
 #include "sv2_strat.h"
 #include "sv2_work.h"
+#include "../src/sv2_strat.c"
 
 ckpool_t ckpool;
 
@@ -28,9 +30,14 @@ struct opened_channel {
 };
 
 static struct opened_channel opened;
-static unsigned int success_count, sessions;
+static unsigned int success_count, sessions, session_open_calls;
 static int64_t expected_client;
 static uint32_t expected_request;
+static void *queued_share;
+static double accounted_diff;
+static uint64_t acknowledged_diff;
+static bool custom_test;
+static unsigned int custom_successes;
 
 static void require(bool condition, const char *message)
 {
@@ -44,6 +51,8 @@ void logmsg(int __maybe_unused loglevel, const char __maybe_unused *fmt, ...)
 {
 }
 
+static uint32_t ack_last_seq, ack_count;
+
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen)
 {
 	struct sv2_frame frame;
@@ -54,6 +63,21 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 
 	require(client_id == expected_client, "reply sent to wrong connection");
 	require(sv2_decode_header(plain, plainlen, &frame), "reply header");
+	if (frame.msg_type == SV2_MSG_SET_CUSTOM_MINING_JOB_SUCCESS) {
+		custom_successes++;
+		free(plain);
+		return;
+	}
+	if (frame.msg_type == SV2_MSG_SUBMIT_SHARES_SUCCESS) {
+		struct sv2_submit_shares_success ack;
+
+		require(sv2_decode_submit_shares_success(p, end - p, &ack), "decode share ack");
+		acknowledged_diff += ack.new_shares_sum;
+		ack_last_seq = ack.last_sequence_number;
+		ack_count = ack.new_submits_accepted_count;
+		free(plain);
+		return;
+	}
 	if (frame.msg_type == SV2_MSG_SET_TARGET) {
 		free(plain);
 		return;
@@ -75,13 +99,18 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 	free(plain);
 }
 
+static bool drop_during_open;
+
 bool stratifier_sv2_open_session(int64_t __maybe_unused connector_id,
 		uint32_t __maybe_unused channel_id, const char __maybe_unused *user_identity,
 		const char __maybe_unused *address, int __maybe_unused server,
 		const uint8_t __maybe_unused *enonce1, int __maybe_unused enonce1_len,
 		double __maybe_unused diff, int64_t *out_instance_id)
 {
+	session_open_calls++;
 	*out_instance_id = ++sessions;
+	if (drop_during_open)
+		sv2_strat_drop_client(connector_id);
 	return true;
 }
 
@@ -114,7 +143,7 @@ bool stratifier_sv2_merkle_root(int64_t __maybe_unused instance_id,
 
 bool sv2_jd_enabled(void)
 {
-	return false;
+	return custom_test;
 }
 
 static void send_request(uint8_t type, const uint8_t *payload, size_t len, bool setup)
@@ -181,6 +210,455 @@ static void check_connection(int64_t client_id, bool extended_first)
 	}
 }
 
+/* Submit an old job after two retargets; both the worker and wire ACK must
+ * retain the job's difficulty for standard and extended channels. */
+static void check_job_targets(bool extended)
+{
+	struct sv2_channel *ch;
+	struct sv2_submit_shares_extended sub = {0};
+	uint8_t payload[128];
+	size_t len;
+
+	ckpool.nonce1length = 4;
+	ckpool.nonce2length = 8;
+	check_connection(1, extended);
+	ch = channel_find_ref(1, SV2_FIRST_CHANNEL_ID);
+	sv2_strat_set_instance_diff(ch->instance_id, 100);
+	mutex_lock(&sv2_lock);
+	channel_note_job_locked(ch, 1, 1000, false, NULL, 0x20000000, false);
+	mutex_unlock(&sv2_lock);
+	sv2_strat_set_instance_diff(ch->instance_id, 400);
+	mutex_lock(&sv2_lock);
+	channel_note_job_locked(ch, 2, 1001, false, NULL, 0x20000000, false);
+	mutex_unlock(&sv2_lock);
+
+	sub.base.channel_id = ch->channel_id;
+	sub.base.sequence_number = 1;
+	sub.base.job_id = 1;
+	sub.base.version = 0x20000000;
+	sub.extranonce_len = ch->extranonce_size;
+	require(sv2_encode_submit_shares_extended(payload, sizeof(payload), &len, &sub), "encode share");
+	send_request(extended ? SV2_MSG_SUBMIT_SHARES_EXTENDED : SV2_MSG_SUBMIT_SHARES_STANDARD,
+		     payload, extended ? len : 24, false);
+	require(queued_share != NULL, "share queued");
+	sv2_strat_set_instance_diff(ch->instance_id, 50);
+	accounted_diff = 0;
+	acknowledged_diff = 0;
+	sv2_strat_process_share_job(queued_share);
+	queued_share = NULL;
+	flush_success_batch(ch);
+	require(accounted_diff == 100 && acknowledged_diff == 100,
+		"old active job keeps its target across retargets and queue delay");
+	channel_put(ch);
+	sv2_strat_drop_all();
+}
+
+static void check_custom_request(struct sv2_set_custom_mining_job *req, bool accept)
+{
+	uint8_t payload[65536], *frame, *reply;
+	size_t len, flen, rlen;
+	unsigned int before = custom_successes;
+
+	require(sv2_encode_set_custom_mining_job(payload, sizeof(payload), &len, req), "encode custom");
+	require(sv2_build_frame(SV2_CHANNEL_MSG_BIT, SV2_MSG_SET_CUSTOM_MINING_JOB,
+		payload, len, &frame, &flen), "frame custom");
+	reply = sv2_strat_handle_frame(expected_client, frame, flen, &rlen);
+	if (accept)
+		require(!reply && custom_successes == before + 1, "custom accepted");
+	else
+		require(reply && reply[2] == SV2_MSG_SET_CUSTOM_MINING_JOB_ERROR &&
+			custom_successes == before, "custom rejected");
+	free(frame);
+	free(reply);
+}
+
+static void check_custom_validation(void)
+{
+	struct sv2_set_custom_mining_job req = {0};
+	struct sv2_channel *ch;
+	struct sv2_client *client;
+	uint8_t outputs[3003] = {0}, zeros[12] = {0}, hash[32];
+	char error[64];
+	double diff;
+	unsigned int i;
+
+	custom_test = true;
+	ckpool.nonce1length = 4;
+	ckpool.nonce2length = 8;
+	check_connection(1, true);
+	client = client_get(1, false);
+	client->flags |= SV2_FLAG_REQUIRES_WORK_SELECTION;
+	client_put(client);
+	ch = channel_find_ref(1, SV2_FIRST_CHANNEL_ID);
+	req.channel_id = ch->channel_id;
+	req.mining_job_token_len = 1;
+	req.version = 0x20000000;
+	memset(req.prev_hash, 0x12, 32);
+	req.nbits = 0x17021ec5;
+	req.min_ntime = time(NULL) - 10;
+	req.coinbase_prefix_len = ser_number(req.coinbase_prefix, 700000);
+	req.coinbase_tx_version = 2;
+	req.coinbase_tx_input_nSequence = UINT32_MAX;
+	outputs[0] = 0xfd; outputs[1] = 0x2c; outputs[2] = 1;
+	for (i = 0; i < 300; i++) {
+		outputs[3 + i * 10 + 8] = 1;
+		outputs[3 + i * 10 + 9] = 0x51;
+	}
+	req.coinbase_tx_outputs = outputs;
+	req.coinbase_tx_outputs_len = sizeof(outputs);
+	check_custom_request(&req, true);
+	require(validate_custom_share(ch->custom, zeros, 4, zeros, 8,
+		req.min_ntime, 0, req.version, hash, &diff, error, sizeof(error)),
+		"accepted large coinbase hashes successfully");
+	/* Group requests install one shared ID/material on extended members.
+	 * Standard members are ignored and invalid group requests change none. */
+	{
+		struct sv2_channel *member, *tmp;
+		uint32_t group_job;
+		unsigned int count = 0, before;
+		uint8_t payload[65536];
+		size_t len;
+
+		req.channel_id = SV2_EXTENDED_GROUP_ID;
+		check_custom_request(&req, true);
+		group_job = ch->active_job_id;
+		HASH_ITER(hh, sv2_channels, member, tmp) {
+			if (member->standard) {
+				require(!member->custom, "standard channel ignores group custom job");
+				continue;
+			}
+			require(member->active_job_id == group_job && member->custom == ch->custom,
+				"extended group shares job ID and immutable material");
+			count++;
+		}
+		require(count == 4 && ch->custom->refs == count, "group material references");
+		req.nbits++;
+		check_custom_request(&req, false);
+		req.nbits--;
+		require(ch->active_job_id == group_job, "invalid group request is atomic");
+		req.channel_id = SV2_STANDARD_GROUP_ID;
+		before = custom_successes;
+		require(sv2_encode_set_custom_mining_job(payload, sizeof(payload), &len, &req),
+			"encode standard group custom request");
+		send_request(SV2_MSG_SET_CUSTOM_MINING_JOB, payload, len, false);
+		require(custom_successes == before, "standard-only group ignored");
+		req.channel_id = ch->channel_id;
+	}
+	req.min_ntime = 0;
+	check_custom_request(&req, false);
+	req.min_ntime = time(NULL) + 7201;
+	check_custom_request(&req, false);
+	req.min_ntime = time(NULL);
+	req.nbits++;
+	check_custom_request(&req, false);
+	req.nbits--;
+	req.coinbase_prefix[1] ^= 1;
+	check_custom_request(&req, false);
+	req.coinbase_prefix[1] ^= 1;
+	req.coinbase_prefix_len = 89;
+	check_custom_request(&req, false);
+	channel_put(ch);
+	sv2_strat_drop_all();
+	custom_test = false;
+}
+
+static void check_admission_limits(void)
+{
+	struct sv2_client *c;
+	unsigned int i;
+
+	c = client_get(77, true);
+	mutex_lock(&sv2_lock);
+	for (i = 0; i < SV2_MAX_SHARES_CLIENT; i++)
+		require(reserve_share_locked(c, sizeof(struct sv2_share_job)), "share reservation");
+	require(!reserve_share_locked(c, sizeof(struct sv2_share_job)), "client share count cap");
+	mutex_unlock(&sv2_lock);
+	sv2_strat_drop_client(77);
+	for (i = 0; i < SV2_MAX_SHARES_CLIENT; i++)
+		release_share(c, sizeof(struct sv2_share_job));
+	require(!sv2_queued_shares && !sv2_queued_share_bytes, "drop drains reservations");
+	mutex_lock(&sv2_lock);
+	require(reserve_share_locked(c, SV2_MAX_SHARE_BYTES_CLIENT), "byte budget boundary");
+	require(!reserve_share_locked(c, 1), "client share byte cap");
+	mutex_unlock(&sv2_lock);
+	release_share(c, SV2_MAX_SHARE_BYTES_CLIENT);
+	client_put(c);
+
+	for (i = 0; i < SV2_MAX_CHANNELS_CLIENT / 8; i++)
+		check_connection(1, true);
+	c = client_get(1, false);
+	require(!alloc_channel_id(c), "channel admission cap");
+	client_put(c);
+	sv2_strat_drop_all();
+}
+
+static void check_open_disconnect(bool extended)
+{
+	uint8_t payload[512], target[32], *p = payload;
+	unsigned int before;
+
+	check_connection(1, false);
+	memset(target, 0xff, sizeof(target));
+	sv2_write_u32(&p, 99);
+	sv2_write_str0_255(&p, "worker");
+	sv2_write_f32(&p, 0);
+	sv2_write_u256(&p, target);
+	if (extended)
+		sv2_write_u16(&p, 0);
+	before = success_count;
+	drop_during_open = true;
+	send_request(extended ? SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL :
+		     SV2_MSG_OPEN_STANDARD_MINING_CHANNEL, payload, p - payload, false);
+	drop_during_open = false;
+	require(!sessions && !sv2_channels && !sv2_clients && success_count == before,
+		"disconnect during authentication leaves no orphan session or channel");
+}
+
+static void check_protocol_validation(void)
+{
+	const uint32_t bad[] = {0x80000000, 0xbf800000, 0x7f800000, 0xff800000,
+		0x7fc00000, 0x7f800001};
+	struct sv2_client c = {0};
+	struct sv2_setup_connection sc = {0};
+	struct sv2_setup_connection_error err;
+	uint8_t payload[512], *p, *reply, target[32];
+	size_t len, rlen;
+	unsigned int i;
+	int traps;
+
+	ckpool.version_mask = 0;
+	sc.min_version = sc.max_version = 2;
+	sc.flags = UINT32_MAX;
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &sc), "encode flags");
+	reply = handle_setup(&c, payload, len, &rlen);
+	require(reply && !c.setup_ok && sv2_decode_setup_connection_error(reply + 6, rlen - 6, &err),
+		"unsupported setup flags rejected");
+	require(err.flags == (UINT32_MAX & ~SV2_FLAG_REQUIRES_STANDARD_JOBS), "all bad flags returned");
+	free(reply);
+	c.setup_ok = true;
+	memset(target, 0xff, sizeof(target));
+	traps = feenableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+	for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+		p = payload;
+		sv2_write_u32(&p, 1);
+		sv2_write_str0_255(&p, "worker");
+		sv2_write_u32(&p, bad[i]); /* Preserve signalling NaN bits without arithmetic. */
+		sv2_write_u256(&p, target);
+		reply = handle_open_standard(&c, payload, p - payload, &rlen);
+		require(reply && reply[2] == SV2_MSG_OPEN_MINING_CHANNEL_ERROR, "bad standard hashrate");
+		free(reply);
+		sv2_write_u16(&p, 0);
+		reply = handle_open_extended(&c, payload, p - payload, &rlen);
+		require(reply && reply[2] == SV2_MSG_OPEN_MINING_CHANNEL_ERROR, "bad extended hashrate");
+		free(reply);
+		{
+			struct sv2_client *live = client_get(1, true);
+			uint8_t *frame;
+			size_t flen;
+
+			live->setup_ok = true;
+			p = payload;
+			sv2_write_u32(&p, 1);
+			sv2_write_u32(&p, bad[i]);
+			sv2_write_u256(&p, target);
+			require(sv2_build_frame(SV2_CHANNEL_MSG_BIT, SV2_MSG_UPDATE_CHANNEL,
+				payload, p - payload, &frame, &flen), "encode invalid update");
+			reply = sv2_strat_handle_frame(1, frame, flen, &rlen);
+			require(reply && reply[2] == SV2_MSG_UPDATE_CHANNEL_ERROR, "bad update hashrate");
+			free(reply);
+			free(frame);
+			client_put(live);
+			sv2_strat_drop_client(1);
+		}
+	}
+	fedisableexcept(FE_INVALID | FE_DIVBYZERO | FE_OVERFLOW);
+	if (traps)
+		feenableexcept(traps);
+	require(!sessions && !sv2_channels, "invalid opens create no sessions");
+}
+
+/* Exercise decoded wire identities before the session/user allocator. The
+ * session stub deliberately accepts anything: invalid input must not reach it. */
+static void check_worker_identities(void)
+{
+	const char *bad[] = {"", ".", "_", ".worker", "_worker", "user/worker"};
+	const char *good[] = {"user", "user.worker", "user_worker", "user.", "user_"};
+	struct sv2_setup_connection setup = {0};
+	uint8_t payload[512], target[32], *p;
+	size_t len;
+	unsigned int i, extended, calls = session_open_calls;
+
+	require(workername_error(NULL) != NULL, "NULL identity rejected");
+	expected_client = 3;
+	setup.min_version = setup.max_version = 2;
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &setup), "identity setup");
+	send_request(SV2_MSG_SETUP_CONNECTION, payload, len, true);
+	memset(target, 0xff, sizeof(target));
+	for (extended = 0; extended < 2; extended++) {
+		for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+			struct sv2_open_channel_error err;
+			struct sv2_client *c;
+			uint8_t *frame, *reply;
+			size_t flen, rlen;
+
+			require(workername_error(bad[i]) != NULL, "invalid worker name rejected");
+			p = payload;
+			sv2_write_u32(&p, i + 1);
+			sv2_write_str0_255(&p, bad[i]);
+			sv2_write_f32(&p, 0);
+			sv2_write_u256(&p, target);
+			if (extended)
+				sv2_write_u16(&p, 0);
+			require(sv2_build_frame(0, extended ? SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL :
+				SV2_MSG_OPEN_STANDARD_MINING_CHANNEL, payload, p - payload, &frame, &flen),
+				"invalid identity frame");
+			reply = sv2_strat_handle_frame(expected_client, frame, flen, &rlen);
+			require(reply && reply[2] == SV2_MSG_OPEN_MINING_CHANNEL_ERROR &&
+				sv2_decode_open_channel_error(reply + SV2_FRAME_HEADER_LEN,
+					rlen - SV2_FRAME_HEADER_LEN, &err), "identity error reply");
+			require(err.request_id == i + 1 && !strcmp(err.error_code, "invalid-username"),
+				"invalid identity returns request ID and error code");
+			require(session_open_calls == calls && !sessions && !sv2_channels,
+				"invalid identity never reaches session or user allocation");
+			c = client_get(expected_client, false);
+			require(c && c->next_channel_id == SV2_FIRST_CHANNEL_ID,
+				"invalid identity consumes no channel IDs");
+			client_put(c);
+			free(reply);
+			free(frame);
+		}
+	}
+	/* The same connection can still open valid names after repeated errors. */
+	for (extended = 0; extended < 2; extended++) {
+		for (i = 0; i < sizeof(good) / sizeof(good[0]); i++) {
+			require(!workername_error(good[i]), "valid worker syntax preserved");
+			p = payload;
+			expected_request = i + 100;
+			sv2_write_u32(&p, expected_request);
+			sv2_write_str0_255(&p, good[i]);
+			sv2_write_f32(&p, 0);
+			sv2_write_u256(&p, target);
+			if (extended)
+				sv2_write_u16(&p, 0);
+			send_request(extended ? SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL :
+				SV2_MSG_OPEN_STANDARD_MINING_CHANNEL, payload, p - payload, false);
+		}
+	}
+	require(sessions == 10, "valid names create sessions");
+	sv2_strat_drop_client(expected_client);
+	require(!sessions && !sv2_channels, "identity test cleans up sessions");
+}
+
+static void check_batch_timer(void)
+{
+	struct sv2_channel *ch;
+
+	check_connection(1, true);
+	ch = channel_find_ref(1, SV2_FIRST_CHANNEL_ID);
+	acknowledged_diff = 0;
+	note_share_success(ch, UINT32_MAX, 100);
+	flush_success_batch(ch);
+	require(ack_last_seq == UINT32_MAX && ack_count == 1, "first sequence batch");
+	note_share_success(ch, 0, 200);
+	ch->batch_start.tv_sec -= 2;
+	sv2_strat_flush_aged_shares();
+	require(ack_last_seq == 0 && ack_count == 1 && acknowledged_diff == 300,
+		"aged batch flushes independently and sequence wraps");
+	require(!ch->batch_count && !ch->batch_shares_sum, "batch counters reset");
+	note_share_success(ch, 9, 300);
+	flush_success_batch(ch);
+	note_share_success(ch, 8, 400);
+	flush_success_batch(ch);
+	require(ack_last_seq == 8 && ack_count == 1 && acknowledged_diff == 1000,
+		"out of order worker completion reports its own batch");
+	channel_put(ch);
+	sv2_strat_drop_all();
+}
+
+/* Spec 5.1: BIP323 bits 5-28 roll freely, nothing else may change. */
+static void check_version_rolling(void)
+{
+	const uint32_t base = 0x20000000;
+
+	require(sv2_submit_version_ok(base | 0x1fffffe0, base, true), "all BIP323 bits roll");
+	require(sv2_submit_version_ok(base | 0x00001fe0, base, true), "bits 5-12 roll");
+	require(!sv2_submit_version_ok(base | 0x00000010, base, true), "bit 4 is fixed");
+	require(!sv2_submit_version_ok(base ^ 0x20000000, base, true), "bit 29 is fixed");
+	require(!sv2_submit_version_ok(base | 0x00002000, base, false), "no rolling is exact");
+	require(sv2_submit_version_ok(base, base, false), "unrolled version accepted");
+}
+
+static unsigned int count_channels(int64_t client_id, bool standard)
+{
+	struct sv2_channel *ch, *tmp;
+	unsigned int n = 0;
+
+	mutex_lock(&sv2_lock);
+	HASH_ITER(hh, sv2_channels, ch, tmp) {
+		if (ch->client_id == client_id && ch->standard == standard)
+			n++;
+	}
+	mutex_unlock(&sv2_lock);
+	return n;
+}
+
+static void send_close(uint32_t channel_id)
+{
+	uint8_t payload[64], *p = payload;
+
+	sv2_write_u32(&p, channel_id);
+	sv2_write_str0_255(&p, "test");
+	send_request(SV2_MSG_CLOSE_CHANNEL, payload, p - payload, false);
+}
+
+/* Spec 5.3.9: closing a group channel closes every channel in the group. */
+static void check_close_group(void)
+{
+	ckpool.nonce1length = 4;
+	ckpool.nonce2length = 8;
+	check_connection(1, false);
+	require(count_channels(1, true) == 4 && count_channels(1, false) == 4 &&
+		sessions == 8, "four channels of each kind open");
+	send_close(SV2_FIRST_CHANNEL_ID);
+	require(count_channels(1, true) + count_channels(1, false) == 7 && sessions == 7,
+		"single channel close");
+	send_close(SV2_STANDARD_GROUP_ID);
+	require(!count_channels(1, true) && count_channels(1, false) >= 3,
+		"standard group closed, extended untouched");
+	send_close(SV2_EXTENDED_GROUP_ID);
+	require(!count_channels(1, false) && !sessions, "extended group closed");
+	sv2_strat_drop_all();
+}
+
+/* Spec 5.3.1: a pool with no version mask must say so, as standard jobs
+ * otherwise always permit rolling. */
+static void check_fixed_version(void)
+{
+	const uint32_t masks[] = {0, 0x1fffe000};
+	struct sv2_setup_connection_success ok;
+	struct sv2_setup_connection sc = {0};
+	uint32_t saved = ckpool.version_mask;
+	uint8_t payload[512], *reply;
+	size_t len, rlen;
+	unsigned int i;
+
+	sc.min_version = sc.max_version = 2;
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &sc), "encode setup");
+	for (i = 0; i < sizeof(masks) / sizeof(masks[0]); i++) {
+		struct sv2_client c = {0};
+
+		ckpool.version_mask = masks[i];
+		reply = handle_setup(&c, payload, len, &rlen);
+		require(reply && c.setup_ok && reply[2] == SV2_MSG_SETUP_CONNECTION_SUCCESS &&
+			sv2_decode_setup_connection_success(reply + 6, rlen - 6, &ok),
+			"setup accepted");
+		require(!!(ok.flags & SV2_FLAG_REQUIRES_FIXED_VERSION) == !masks[i],
+			"fixed version advertised only without a mask");
+		free(reply);
+	}
+	ckpool.version_mask = saved;
+}
+
 int main(void)
 {
 	const int lengths[][2] = {{4, 8}, {2, 2}, {8, 8}, {8, 2}};
@@ -194,6 +672,18 @@ int main(void)
 		sv2_strat_drop_all();
 		require(!sessions, "all sessions closed");
 	}
+	check_job_targets(false);
+	check_job_targets(true);
+	check_custom_validation();
+	check_admission_limits();
+	check_open_disconnect(false);
+	check_open_disconnect(true);
+	check_protocol_validation();
+	check_batch_timer();
+	check_worker_identities();
+	check_version_rolling();
+	check_fixed_version();
+	check_close_group();
 	puts("sv2_groups: all OK");
 	return 0;
 }
@@ -201,12 +691,14 @@ int main(void)
 /* Unrelated share/JD entry points must not be reached by channel opens. */
 bool stratifier_queue_share_work(bool __maybe_unused is_sv2, void __maybe_unused *payload)
 {
-	require(false, "unexpected stratifier_queue_share_work");
-	return 0;
+	require(!queued_share, "one queued test share");
+	queued_share = payload;
+	return true;
 }
 
 bool stratifier_sv2_account_share(int64_t __maybe_unused instance_id, int64_t __maybe_unused workbase_id,
 				  const unsigned char __maybe_unused hash[32], double __maybe_unused sdiff,
+				  double __maybe_unused job_diff,
 				  char __maybe_unused *errbuf, size_t __maybe_unused errbufsz,
 				  bool __maybe_unused *network_diff_met)
 {
@@ -228,11 +720,11 @@ bool stratifier_sv2_submit_block_bin(const unsigned char __maybe_unused *block, 
 
 bool stratifier_sv2_submit_share(int64_t __maybe_unused instance_id, int64_t __maybe_unused workbase_id,
 				 uint32_t __maybe_unused ntime, uint32_t __maybe_unused nonce, uint32_t __maybe_unused version,
-				 const char __maybe_unused *nonce2hex,
+				 const char __maybe_unused *nonce2hex, double __maybe_unused job_diff,
 				 char __maybe_unused *errbuf, size_t __maybe_unused errbufsz, double __maybe_unused *sdiff_out)
 {
-	require(false, "unexpected stratifier_sv2_submit_share");
-	return 0;
+	accounted_diff = job_diff;
+	return true;
 }
 
 bool stratifier_sv2_tip_for_jd(uint32_t __maybe_unused *version_out, uint32_t __maybe_unused *ntime_out,
@@ -265,14 +757,39 @@ bool sv2_jd_rebuild_solved_block(const uint8_t __maybe_unused *token, uint8_t __
 
 bool sv2_jd_token_is_declared(const uint8_t __maybe_unused *token, uint8_t __maybe_unused token_len)
 {
-	require(false, "unexpected sv2_jd_token_is_declared");
-	return 0;
+	return custom_test;
 }
 
 bool sv2_jd_token_outputs_fund_payout(const uint8_t __maybe_unused *token, uint8_t __maybe_unused token_len,
 				      const uint8_t __maybe_unused *outputs, uint16_t __maybe_unused outputs_len)
 {
-	require(false, "unexpected sv2_jd_token_outputs_fund_payout");
-	return 0;
+	return custom_test;
 }
 
+
+bool stratifier_sv2_custom_tip(uint8_t __maybe_unused prev[32], uint32_t __maybe_unused *nbits,
+				uint32_t __maybe_unused *mintime, int __maybe_unused *height,
+				int64_t __maybe_unused *wb_id)
+{
+	memset(prev, 0x12, 32);
+	*nbits = 0x17021ec5;
+	*mintime = time(NULL) - 60;
+	*height = 700000;
+	*wb_id = 1000;
+	return custom_test;
+}
+
+bool sv2_jd_custom_matches(const struct sv2_set_custom_mining_job __maybe_unused *req,
+			  uint8_t __maybe_unused hole)
+{
+	return custom_test;
+}
+
+bool sv2_jd_pin_token(const uint8_t __maybe_unused *token, uint8_t __maybe_unused len)
+{
+	return custom_test;
+}
+
+void sv2_jd_unpin_token(const uint8_t __maybe_unused *token, uint8_t __maybe_unused len)
+{
+}

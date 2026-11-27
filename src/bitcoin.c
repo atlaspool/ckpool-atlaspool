@@ -239,6 +239,7 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 	gbt->version = version;
 
 	gbt->curtime = curtime;
+	gbt->mintime = yyjson_get_uint(yyjson_obj_get(res_val, "mintime"));
 
 	snprintf(gbt->ntime, 9, "%08x", curtime);
 	yyjson_mut_obj_add_str(mut_doc, mut_root, "ntime", gbt->ntime);
@@ -401,43 +402,34 @@ out:
 	return ret;
 }
 
-bool submit_block(connsock_t *cs, const char *params)
+/* Make one submitblock call. Returns 1 if the node accepted the block (or
+ * already had it), 0 if the node answered and rejected it, and -1 if no usable
+ * answer came back, in which case the caller may retry elsewhere or later. */
+int submit_block(connsock_t *cs, const char *params)
 {
-	yyjson_doc *doc;
 	yyjson_val *root, *res_val;
-	int len, retries = 0;
 	const char *res_ret;
-	bool ret = false;
+	yyjson_doc *doc;
 	char *rpc_req;
+	int len, ret = -1;
 
 	len = strlen(params) + 64;
-retry:
 	rpc_req = ckalloc(len);
 	sprintf(rpc_req, "{\"method\": \"submitblock\", \"params\": [\"%s\"]}\n", params);
 	doc = yyjson_rpc_call(cs, rpc_req);
 	dealloc(rpc_req);
 	if (!doc) {
 		LOGWARNING("%s:%s Failed to get valid json response to submitblock", cs->url, cs->port);
-		if (++retries < 5)
-			goto retry;
 		return ret;
 	}
 	root = yyjson_doc_get_root(doc);
 	if (unlikely(!root)) {
 		LOGERR("Failed to get json root in response to submitblock");
-		if (++retries < 5) {
-			yyjson_doc_free(doc);
-			goto retry;
-		}
 		goto out;
 	}
 	res_val = yyjson_obj_get(root, "result");
 	if (!res_val) {
 		LOGWARNING("Failed to get result in json response to submitblock");
-		if (++retries < 5) {
-			yyjson_doc_free(doc);
-			goto retry;
-		}
 		goto out;
 	}
 	if (!yyjson_is_null(res_val)) {
@@ -445,15 +437,17 @@ retry:
 		if (res_ret && strlen(res_ret)) {
 			LOGWARNING("SUBMIT BLOCK RETURNED: %s", res_ret);
 			/* Consider duplicate response as an accepted block */
-			if (safecmp(res_ret, "duplicate"))
+			if (safecmp(res_ret, "duplicate")) {
+				ret = 0;
 				goto out;
+			}
 		} else {
 			LOGWARNING("SUBMIT BLOCK GOT NO RESPONSE!");
 			goto out;
 		}
 	}
 	LOGWARNING("BLOCK ACCEPTED!");
-	ret = true;
+	ret = 1;
 out:
 	yyjson_doc_free(doc);
 	return ret;
@@ -526,4 +520,26 @@ out_free:
 	yyjson_doc_free(doc);
 out:
 	return ret;
+}
+
+/* Query a specific parent, so a concurrent tip change cannot mix contexts. */
+uint32_t get_block_mintime(connsock_t *cs, const char *hash)
+{
+	yyjson_doc *doc;
+	yyjson_val *value;
+	char request[160];
+	uint64_t mtp = 0;
+
+	if (strlen(hash) != 64 || !validhex(hash))
+		return 0;
+	snprintf(request, sizeof(request),
+		 "{\"method\":\"getblockheader\",\"params\":[\"%s\",true]}\n", hash);
+	doc = yyjson_rpc_response(cs, request);
+	if (!doc)
+		return 0;
+	value = yyjson_obj_get(yyjson_obj_get(yyjson_doc_get_root(doc), "result"), "mediantime");
+	if (yyjson_is_uint(value))
+		mtp = yyjson_get_uint(value);
+	yyjson_doc_free(doc);
+	return mtp && mtp < UINT32_MAX ? (uint32_t)mtp + 1 : 0;
 }
