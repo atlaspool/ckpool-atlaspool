@@ -1,8 +1,8 @@
 AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_srcdir)/src/libckpool.a
 
-check_PROGRAMS = sha256 validate_address reject_stats base64
-TESTS = sha256 validate_address reject_stats base64
+check_PROGRAMS = sha256 validate_address reject_stats share_table base64
+TESTS = sha256 validate_address reject_stats share_table base64
 
 sha256_SOURCES = sha256.c
 base64_SOURCES = base64.c
@@ -13,6 +13,12 @@ reject_stats_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
 reject_stats_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
 reject_stats_LDFLAGS = -Wl,--gc-sections
 
+# ATLASPOOL: deferred workbase/share table cleanup (add_base off the block path).
+# Same stratifier include as reject_stats; yyjson is needed to free workbases.
+share_table_SOURCES = share_table.c $(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c
+share_table_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+share_table_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+share_table_LDFLAGS = -Wl,--gc-sections
 # Exercise address validation with a local RPC stub; no bitcoind is contacted.
 validate_address_SOURCES = validate_address.c $(top_srcdir)/src/bitcoin.c \
 	$(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c

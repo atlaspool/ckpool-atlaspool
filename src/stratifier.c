@@ -10,6 +10,7 @@
 #include "config.h"
 
 #include <arpa/inet.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -17,9 +18,16 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 #include <math.h>
+#include <sched.h>
 #include <string.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#endif
 
 #ifdef HAVE_ZMQ_H
 #include <zmq.h>
@@ -494,6 +502,12 @@ struct stratifier_data {
 	ckmsgq_t *sshareq;	// Stratum share sends
 	ckmsgq_t *sauthq;	// Stratum authorisations
 	ckmsgq_t *stxnq;	// Transaction requests
+	/* ATLASPOOL: low priority deferred cleanup queue, NULL unless
+	 * CKPOOL_DEFER_CLEANUP=1 (see ATLASPOOL_MODIFICATIONS.md #8) */
+	ckmsgq_t *cleanupq;
+	/* Number of block_update calls in flight, so the cleanup thread can
+	 * yield to them */
+	int updating;
 
 	int user_instance_id;
 
@@ -841,6 +855,291 @@ static void generate_coinbase(workbase_t *wb)
 static void stratum_broadcast_update(sdata_t *sdata, const workbase_t *wb, bool clean);
 static void stratum_broadcast_updates(sdata_t *sdata, bool clean);
 
+/* ATLASPOOL: deferred cleanup of discarded workbases and share table entries.
+ *
+ * Aging a workbase (age_share_hashtable + clear_userwb + freeing it, including
+ * the IPC template destroy) and the share table purge used to run inside
+ * add_base() on the updater thread, ahead of the stratum broadcast on a block
+ * change. With CKPOOL_DEFER_CLEANUP=1 add_base() only unlinks aged workbases
+ * from the workbase table, so no share can be validated against them from
+ * that moment, and hands them to a nice'd thread that frees them in slices.
+ * Share table entries of discarded workbases are unreachable (the workbase
+ * lookup fails before the duplicate check) so leaving them for a short time
+ * credits nothing stale. With the flag off the original inline code runs. */
+#define CLEANUP_SLICE		2000	/* Table entries or users per lock hold */
+#define CLEANUP_DELAY_MS	250	/* Minimum age of a request before it is processed */
+#define CLEANUP_NICE		10
+#define CLEANUP_YIELD_MAX_MS	500	/* Longest wait for a block_update to finish */
+
+static bool defer_cleanup;	/* CKPOOL_DEFER_CLEANUP=1 */
+static bool earlytime_on;	/* CKPOOL_EARLYTIME=1 */
+
+typedef struct deferred_wb {
+	workbase_t *wb;
+	struct deferred_wb *next;
+} deferred_wb_t;
+
+typedef struct deferred_cleanup {
+	deferred_wb_t *wbs;	/* Workbases already removed from sdata->workbases */
+	int nwbs;
+	bool purge;		/* A block change asked for a share table purge */
+	int64_t queued_us;
+} deferred_cleanup_t;
+
+typedef struct cleanup_stats {
+	int shares_walked, shares_purged, users_walked, userwbs_cleared;
+	int64_t purge_us, clear_us, free_us;
+} cleanup_stats_t;
+
+/* Timers for one block_update, filled in only when CKPOOL_EARLYTIME=1. All
+ * stamps are CLOCK_MONOTONIC microseconds. Only clock reads are added. */
+typedef struct earlytime {
+	int64_t t_start, t_ipc, t_coinbase, t_ab_start, t_ab_locked, t_ab_aged, t_ab_gen, t_ab_purge, t_ab_end;
+	int64_t cpu_start;
+	int64_t agewalk_us, clear_us, free_us;
+	int shares_pre, users, users_built, aged;
+	bool defer;
+} earlytime_t;
+
+/* The updater thread's own timers; NULL on every other thread */
+static __thread earlytime_t *et_cur;
+
+static inline int64_t mono_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static inline int64_t thread_cpu_us(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
+}
+
+static void atlas_env_init(void)
+{
+	const char *e = getenv("CKPOOL_DEFER_CLEANUP");
+
+	defer_cleanup = e && !strcmp(e, "1");
+	e = getenv("CKPOOL_EARLYTIME");
+	earlytime_on = e && !strcmp(e, "1");
+}
+
+/* Test hook, called between slices with no lock held */
+static void (*cleanup_slice_hook)(sdata_t *sdata);
+
+/* Let a running block_update finish between slices. Bounded so a stuck
+ * updater cannot starve cleanup for long. */
+static void cleanup_yield(sdata_t *sdata)
+{
+	int waited = 0;
+
+	if (unlikely(cleanup_slice_hook))
+		cleanup_slice_hook(sdata);
+	while (__atomic_load_n(&sdata->updating, __ATOMIC_ACQUIRE) && waited < CLEANUP_YIELD_MAX_MS) {
+		cksleep_ms(2);
+		waited += 2;
+	}
+	sched_yield();
+}
+
+/* As purge_share_hashtable (ids == NULL: remove entries whose workbase is no
+ * longer in the table) or as age_share_hashtable for several workbases at once
+ * (remove entries whose workbase id is in ids), but in slices, dropping both
+ * locks between them. Only this thread deletes from the table; every other
+ * thread only appends, so the saved next pointer stays valid across the
+ * unlocked gap. A share appended behind the cursor is seen by the walk if it
+ * arrives before the end, otherwise by the next run. slice == 0 walks
+ * everything under one lock hold. */
+static int purge_shares_sliced(sdata_t *sdata, const int slice, const int64_t *ids, const int nids,
+			       cleanup_stats_t *cs)
+{
+	share_t *cursor = NULL, *share;
+	int purged = 0, walked = 0;
+	bool first = true;
+
+	while (42) {
+		int n = 0;
+
+		ck_rlock(&sdata->workbase_lock);
+		mutex_lock(&sdata->share_lock);
+		share = first ? sdata->shares : cursor;
+		first = false;
+		while (share && (!slice || n < slice)) {
+			share_t *next = (share_t *)share->hh.next;
+			bool remove = false;
+			int i;
+
+			if (ids) {
+				for (i = 0; i < nids; i++) {
+					if (share->workbase_id == ids[i]) {
+						remove = true;
+						break;
+					}
+				}
+			} else {
+				workbase_t *wb;
+
+				HASH_FIND_I64(sdata->workbases, &share->workbase_id, wb);
+				remove = !wb;
+			}
+			if (remove) {
+				HASH_DEL(sdata->shares, share);
+				dealloc(share);
+				purged++;
+			}
+			share = next;
+			n++;
+		}
+		cursor = share;
+		walked += n;
+		mutex_unlock(&sdata->share_lock);
+		ck_runlock(&sdata->workbase_lock);
+		if (!cursor)
+			break;
+		cleanup_yield(sdata);
+	}
+	if (cs) {
+		cs->shares_walked += walked;
+		cs->shares_purged += purged;
+	}
+	return purged;
+}
+
+/* Remove the userwbs of every id in ids from all users in one pass of the user
+ * table, slice users at a time. Users are never removed, so the cursor stays
+ * valid across lock drops. */
+static void clear_userwbs_sliced(sdata_t *sdata, const int64_t *ids, const int nids,
+				 const int slice, cleanup_stats_t *cs)
+{
+	user_instance_t *cursor = NULL, *instance;
+	bool first = true;
+	int cleared = 0, walked = 0;
+
+	while (nids > 0) {
+		int n = 0, i;
+
+		ck_wlock(&sdata->instance_lock);
+		instance = first ? sdata->user_instances : cursor;
+		first = false;
+		while (instance && (!slice || n < slice)) {
+			user_instance_t *next = (user_instance_t *)instance->hh.next;
+
+			for (i = 0; i < nids; i++) {
+				struct userwb *userwb;
+
+				HASH_FIND_I64(instance->userwbs, &ids[i], userwb);
+				if (!userwb)
+					continue;
+				HASH_DEL(instance->userwbs, userwb);
+				free(userwb->coinb2bin);
+				free(userwb->coinb2);
+				free(userwb);
+				cleared++;
+			}
+			instance = next;
+			n++;
+		}
+		cursor = instance;
+		walked += n;
+		ck_wunlock(&sdata->instance_lock);
+		if (!cursor)
+			break;
+		cleanup_yield(sdata);
+	}
+	if (cs) {
+		cs->users_walked += walked;
+		cs->userwbs_cleared += cleared;
+	}
+}
+
+static void free_workbase_data(workbase_t *wb);
+
+/* Process one deferred request. The workbases in it are already out of
+ * sdata->workbases with no readers. Entirely independent of which thread
+ * calls it, so tests run it directly. */
+static void run_deferred_cleanup(sdata_t *sdata, deferred_cleanup_t *dc, const int slice,
+				 cleanup_stats_t *cs)
+{
+	deferred_wb_t *dwb, *next;
+	int64_t *ids = NULL, t0;
+	int i = 0;
+
+	if (dc->nwbs)
+		ids = ckalloc(sizeof(int64_t) * dc->nwbs);
+	for (dwb = dc->wbs; dwb; dwb = dwb->next)
+		ids[i++] = dwb->wb->id;
+
+	/* One walk. After a block change it is the full purge (every entry whose
+	 * workbase is gone, which includes the aged ones), otherwise it removes
+	 * just the aged workbases' entries, as the inline code does. */
+	if (dc->purge || dc->nwbs) {
+		t0 = mono_us();
+		purge_shares_sliced(sdata, slice, dc->purge ? NULL : ids, dc->purge ? 0 : dc->nwbs, cs);
+		cs->purge_us += mono_us() - t0;
+	}
+	if (ckpool.btcsolo) {
+		t0 = mono_us();
+		clear_userwbs_sliced(sdata, ids, dc->nwbs, slice, cs);
+		cs->clear_us += mono_us() - t0;
+	}
+	t0 = mono_us();
+	for (dwb = dc->wbs; dwb; dwb = next) {
+		next = dwb->next;
+		free_workbase_data(dwb->wb);
+		free(dwb);
+	}
+	dc->wbs = NULL;
+	cs->free_us += mono_us() - t0;
+	free(ids);
+}
+
+static void cleanup_process(deferred_cleanup_t *dc)
+{
+	sdata_t *sdata = ckpool.sdata;
+	static __thread bool niced;
+	cleanup_stats_t cs = {0};
+	int64_t wait, cpu0, t0;
+
+	if (!niced) {
+		niced = true;
+#ifdef __linux__
+		if (setpriority(PRIO_PROCESS, syscall(SYS_gettid), CLEANUP_NICE))
+			LOGWARNING("Failed to lower cleanup thread priority: %s", strerror(errno));
+#endif
+	}
+	wait = CLEANUP_DELAY_MS * 1000 - (mono_us() - dc->queued_us);
+	if (wait > 0)
+		cksleep_ms((wait + 999) / 1000);
+	cleanup_yield(sdata);
+
+	t0 = mono_us();
+	cpu0 = thread_cpu_us();
+	run_deferred_cleanup(sdata, dc, CLEANUP_SLICE, &cs);
+	if (earlytime_on)
+		LOGWARNING("EARLYTIME deferred_done %s us=%ld cpu_us=%ld delay_us=%ld wbs=%d purge_us=%ld clear_us=%ld free_us=%ld shares_walked=%d shares_purged=%d users_walked=%d userwbs_cleared=%d",
+			   sdata->lastswaphash, (long)(mono_us() - t0), (long)(thread_cpu_us() - cpu0),
+			   (long)(t0 - dc->queued_us), dc->nwbs, (long)cs.purge_us, (long)cs.clear_us,
+			   (long)cs.free_us, cs.shares_walked, cs.shares_purged, cs.users_walked,
+			   cs.userwbs_cleared);
+	free(dc);
+}
+
+static void cleanup_enqueue(sdata_t *sdata, deferred_wb_t *wbs, const int nwbs, const bool purge)
+{
+	deferred_cleanup_t *dc = ckzalloc(sizeof(deferred_cleanup_t));
+
+	dc->wbs = wbs;
+	dc->nwbs = nwbs;
+	dc->purge = purge;
+	dc->queued_us = mono_us();
+	ckmsgq_add(sdata->cleanupq, dc);
+}
+
 static void clear_userwb(sdata_t *sdata, int64_t id)
 {
 	user_instance_t *instance, *tmp;
@@ -860,10 +1159,9 @@ static void clear_userwb(sdata_t *sdata, int64_t id)
 	ck_wunlock(&sdata->instance_lock);
 }
 
-static void clear_workbase(workbase_t *wb)
+/* Free everything a workbase owns. Its userwbs must already be cleared. */
+static void free_workbase_data(workbase_t *wb)
 {
-	if (ckpool.btcsolo)
-		clear_userwb(ckpool.sdata, wb->id);
 	free(wb->flags);
 	free(wb->txn_data);
 	free(wb->txn_hashes);
@@ -882,6 +1180,13 @@ static void clear_workbase(workbase_t *wb)
 		mining_block_template_destroy(wb->tmpl);
 #endif
 	free(wb);
+}
+
+static void clear_workbase(workbase_t *wb)
+{
+	if (ckpool.btcsolo)
+		clear_userwb(ckpool.sdata, wb->id);
+	free_workbase_data(wb);
 }
 
 /* Remove all shares whose workbase has been discarded on block changes. Shares
@@ -1125,8 +1430,10 @@ static void generate_userwbs(sdata_t *sdata, workbase_t *wb)
 {
 	user_instance_t *instance, *tmp;
 	time_t now_t = time(NULL);
+	int64_t built0;
 
 	ck_wlock(&sdata->instance_lock);
+	built0 = sdata->userwbs_generated;
 	HASH_ITER(hh, sdata->user_instances, instance, tmp) {
 		if (!instance->btcaddress)
 			continue;
@@ -1136,6 +1443,10 @@ static void generate_userwbs(sdata_t *sdata, workbase_t *wb)
 		if (!instance->clients && now_t - instance->last_share.tv_sec > USERWB_IDLE_SECS)
 			continue;
 		__generate_userwb(sdata, wb, instance);
+	}
+	if (et_cur) {
+		et_cur->users = HASH_COUNT(sdata->user_instances);
+		et_cur->users_built = sdata->userwbs_generated - built0;
 	}
 	ck_wunlock(&sdata->instance_lock);
 }
@@ -1151,9 +1462,21 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 	 * on different networks (mainnet + testnet thrashing the global). */
 	double old_diff = stats->network_diff;
 	workbase_t *tmp, *tmpa;
+	deferred_wb_t *aged = NULL;
+	earlytime_t *et = et_cur;
 	bool update_global;
-	int len, ret;
+	/* ATLASPOOL: only the main sdata has a cleanup queue, and only with
+	 * CKPOOL_DEFER_CLEANUP=1; everything else takes the original inline path */
+	const bool defer = sdata->cleanupq != NULL;
+	int len, ret, naged = 0;
 
+	if (et) {
+		et->t_ab_start = mono_us();
+		et->defer = defer;
+		mutex_lock(&sdata->share_lock);
+		et->shares_pre = HASH_COUNT(sdata->shares);
+		mutex_unlock(&sdata->share_lock);
+	}
 	ts_realtime(&wb->gentime);
 	/* Stats network_diff is not protected by lock but is not a critical
 	 * value. Share validation and block-solve checks always use
@@ -1222,6 +1545,8 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 	if (sdata->current_workbase)
 		tv_time(&sdata->current_workbase->retired);
 	sdata->current_workbase = wb;
+	if (et)
+		et->t_ab_locked = mono_us();
 
 	/* Is this long enough to ensure we don't dereference a workbase
 	 * immediately? Should be unless clock changes 10 minutes so we use
@@ -1236,16 +1561,44 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 		/*  Age old workbases older than 10 minutes old */
 		if (tmp->gentime.tv_sec < wb->gentime.tv_sec - 600) {
 			HASH_DEL(sdata->workbases, tmp);
+			if (defer) {
+				/* ATLASPOOL: unlinked, so nothing can look it up any more. Its
+				 * entries, userwbs and memory are released by the
+				 * cleanup thread, holding the lock throughout. */
+				deferred_wb_t *dwb = ckalloc(sizeof(deferred_wb_t));
+
+				dwb->wb = tmp;
+				dwb->next = aged;
+				aged = dwb;
+				naged++;
+				continue;
+			}
 			ck_wunlock(&sdata->workbase_lock);
 
 			/* Drop lock to avoid recursive locks */
-			age_share_hashtable(sdata, tmp->id);
-			clear_workbase(tmp);
+			if (et) {
+				int64_t t0 = mono_us(), t1;
+
+				age_share_hashtable(sdata, tmp->id);
+				t1 = mono_us();
+				clear_workbase(tmp);
+				et->agewalk_us += t1 - t0;
+				et->clear_us += mono_us() - t1;
+				et->aged++;
+			} else {
+				age_share_hashtable(sdata, tmp->id);
+				clear_workbase(tmp);
+			}
 
 			ck_wlock(&sdata->workbase_lock);
 		}
 	}
 	ck_wunlock(&sdata->workbase_lock);
+	if (et) {
+		et->t_ab_aged = mono_us();
+		if (defer)
+			et->aged = naged;
+	}
 
 	/* Log the workinfo alongside its sharelog outside of the lock */
 	if (ckpool.logshares) {
@@ -1263,12 +1616,21 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 	 * required to generate_userwbs */
 	if (ckpool.btcsolo)
 		generate_userwbs(sdata, wb);
+	if (et)
+		et->t_ab_gen = mono_us();
 
-	if (*new_block)
+	if (*new_block && !defer)
 		purge_share_hashtable(sdata);
+	if (et)
+		et->t_ab_purge = mono_us();
 
 	if (!ckpool.passthrough)
 		send_workinfo(sdata, wb);
+	if (et)
+		et->t_ab_end = mono_us();
+
+	if (defer && (naged || *new_block))
+		cleanup_enqueue(sdata, aged, naged, *new_block);
 }
 
 static void broadcast_ping(sdata_t *sdata);
@@ -1802,6 +2164,45 @@ static workbase_t *build_ipc_workbase(void)
  * since checking should have been done earlier, and creates the base template
  * for generating work templates. This is a ckmsgq so all uses of this function
  * are serialised. */
+/* ATLASPOOL: one EARLYTIME line per block_update, printed after the broadcast so it
+ * cannot delay the notify. Fields: ipc (template build or getblocktemplate),
+ * coinbase, add_base (lock, aging loop, generate_userwbs, purge, send_workinfo),
+ * start_to_bhc (block_update start to the "Block hash changed" log), bcast,
+ * and the updater thread's CPU time for the whole call.
+ * agewalk/clear are inline costs; with CKPOOL_DEFER_CLEANUP=1 they appear in
+ * the "deferred_done" line instead. */
+static void earlytime_log(sdata_t *sdata, const earlytime_t *et, const bool new_block, const int64_t t_bhc)
+{
+	static int blocks;
+	int64_t now = mono_us(), cpu = thread_cpu_us();
+	int shares_post;
+
+	mutex_lock(&sdata->share_lock);
+	shares_post = HASH_COUNT(sdata->shares);
+	mutex_unlock(&sdata->share_lock);
+	LOGWARNING("EARLYTIME block_update %s nb=%d defer=%d ipc_us=%ld coinbase_us=%ld addbase_us=%ld lock_us=%ld age_loop_us=%ld agewalk_us=%ld clear_us=%ld gen_us=%ld purge_us=%ld send_us=%ld start_to_bhc_us=%ld bcast_us=%ld cpu_us=%ld shares=%d/%d users=%d built=%d aged=%d",
+		   sdata->lastswaphash, new_block, et->defer,
+		   (long)(et->t_ipc - et->t_start), (long)(et->t_coinbase - et->t_ipc),
+		   (long)(et->t_ab_end - et->t_ab_start), (long)(et->t_ab_locked - et->t_ab_start),
+		   (long)(et->t_ab_aged - et->t_ab_locked), (long)et->agewalk_us, (long)et->clear_us,
+		   (long)(et->t_ab_gen - et->t_ab_aged), (long)(et->t_ab_purge - et->t_ab_gen),
+		   (long)(et->t_ab_end - et->t_ab_purge), (long)(t_bhc - et->t_start),
+		   (long)(now - t_bhc), (long)(cpu - et->cpu_start), et->shares_pre, shares_post,
+		   et->users, et->users_built, et->aged);
+	/* Heap state every few blocks, for memory diagnostics */
+#if defined(__GLIBC__) && defined(__GLIBC_PREREQ)
+#if __GLIBC_PREREQ(2, 33)
+	if (new_block && !(blocks++ % 5)) {
+		struct mallinfo2 mi = mallinfo2();
+
+		LOGWARNING("EARLYTIME heap arena=%zu inuse=%zu free=%zu mmap=%zu keepcost=%zu",
+			   mi.arena, mi.uordblks, mi.fordblks, mi.hblkhd, mi.keepcost);
+	}
+#endif
+#endif
+	(void)blocks;
+}
+
 static void block_update(int *prio)
 {
 	bool new_block = false, ret = false;
@@ -1811,7 +2212,16 @@ static void block_update(int *prio)
 	txntable_t *txns = NULL;
 	int retries = 0;
 	workbase_t *wb = NULL;
+	earlytime_t et_local, *et = NULL;
+	int64_t t_bhc = 0;
 
+	__atomic_add_fetch(&sdata->updating, 1, __ATOMIC_RELEASE);
+	if (earlytime_on) {
+		memset(&et_local, 0, sizeof(et_local));
+		et = &et_local;
+		et->t_start = mono_us();
+		et->cpu_start = thread_cpu_us();
+	}
 #ifdef HAVE_CAPNP
 	/* Prefer the mining IPC interface for block templates when enabled and
 	 * ready, falling back to getblocktemplate below on any failure. */
@@ -1857,16 +2267,27 @@ retry:
 		}
 	}
 
+	if (et)
+		et->t_ipc = mono_us();
 	generate_coinbase(wb);
+	if (et) {
+		et->t_coinbase = mono_us();
+		et_cur = et;
+	}
 
 	add_base(sdata, wb, &new_block);
+	et_cur = NULL;
 
 	if (new_block)
 		LOGNOTICE("Block hash changed to %s", sdata->lastswaphash);
+	if (et)
+		t_bhc = mono_us();
 	if (ckpool.btcsolo)
 		stratum_broadcast_updates(sdata, new_block);
 	else
 		stratum_broadcast_update(sdata, wb, new_block);
+	if (et)
+		earlytime_log(sdata, et, new_block, t_bhc);
 	ret = true;
 	LOGINFO("Broadcast updated stratum base");
 	/* Update transactions after stratum broadcast to not delay
@@ -1879,7 +2300,7 @@ retry:
 	if (new_block)
 		sdata->update_time -= ckpool.update_interval / 2;
 out:
-
+	__atomic_sub_fetch(&sdata->updating, 1, __ATOMIC_RELEASE);
 	cksem_post(&sdata->update_sem);
 
 	/* Send a ping to miners if we fail to get a base to keep them
@@ -11001,7 +11422,10 @@ void *stratifier(void *arg)
 	/* Create half as many share processing and receiving threads as there
 	 * are CPUs */
 	threads = sysconf(_SC_NPROCESSORS_ONLN) / 2 ? : 1;
+	atlas_env_init();
 	sdata->updateq = create_ckmsgq("updater", &block_update);
+	if (defer_cleanup)
+		sdata->cleanupq = create_ckmsgq("cleanup", &cleanup_process);
 	sdata->sshareq = create_ckmsgqs("sprocessor", &sshare_process, threads);
 	sdata->ssends = create_ckmsgqs("ssender", &ssend_process, threads);
 	sdata->sauthq = create_ckmsgq("authoriser", &sauth_process);
