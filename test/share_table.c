@@ -373,6 +373,17 @@ static void test_slices(void)
 		assert(has_share(sliced, 4, i));
 }
 
+static void test_defer_env(void)
+{
+	/* Deferred cleanup is the default; only 0/off/false disable it */
+	assert(defer_cleanup_from_env(NULL));
+	assert(defer_cleanup_from_env("1"));
+	assert(defer_cleanup_from_env(""));
+	assert(!defer_cleanup_from_env("0"));
+	assert(!defer_cleanup_from_env("off"));
+	assert(!defer_cleanup_from_env("OFF"));
+	assert(!defer_cleanup_from_env("false"));
+}
 static void test_earlytime_fields(void)
 {
 	sdata_t *def = mk_pool(true), *inl = mk_pool(false);
@@ -405,6 +416,7 @@ int main(void)
 	test_aging();
 	test_block_change();
 	test_slices();
+	test_defer_env();
 	test_earlytime_fields();
 	puts("share_table: all OK");
 	return 0;

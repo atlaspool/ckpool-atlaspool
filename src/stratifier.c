@@ -503,7 +503,7 @@ struct stratifier_data {
 	ckmsgq_t *sauthq;	// Stratum authorisations
 	ckmsgq_t *stxnq;	// Transaction requests
 	/* ATLASPOOL: low priority deferred cleanup queue, NULL unless
-	 * CKPOOL_DEFER_CLEANUP=1 (see ATLASPOOL_MODIFICATIONS.md #8) */
+	 * CKPOOL_DEFER_CLEANUP=0 (see ATLASPOOL_MODIFICATIONS.md #8) */
 	ckmsgq_t *cleanupq;
 	/* Number of block_update calls in flight, so the cleanup thread can
 	 * yield to them */
@@ -860,18 +860,18 @@ static void stratum_broadcast_updates(sdata_t *sdata, bool clean);
  * Aging a workbase (age_share_hashtable + clear_userwb + freeing it, including
  * the IPC template destroy) and the share table purge used to run inside
  * add_base() on the updater thread, ahead of the stratum broadcast on a block
- * change. With CKPOOL_DEFER_CLEANUP=1 add_base() only unlinks aged workbases
+ * change. By default (CKPOOL_DEFER_CLEANUP unset) add_base() only unlinks aged workbases
  * from the workbase table, so no share can be validated against them from
  * that moment, and hands them to a nice'd thread that frees them in slices.
  * Share table entries of discarded workbases are unreachable (the workbase
  * lookup fails before the duplicate check) so leaving them for a short time
- * credits nothing stale. With the flag off the original inline code runs. */
+ * credits nothing stale. With CKPOOL_DEFER_CLEANUP=0 the original inline code runs. */
 #define CLEANUP_SLICE		2000	/* Table entries or users per lock hold */
 #define CLEANUP_DELAY_MS	250	/* Minimum age of a request before it is processed */
 #define CLEANUP_NICE		10
 #define CLEANUP_YIELD_MAX_MS	500	/* Longest wait for a block_update to finish */
 
-static bool defer_cleanup;	/* CKPOOL_DEFER_CLEANUP=1 */
+static bool defer_cleanup;	/* CKPOOL_DEFER_CLEANUP, default on */
 static bool earlytime_on;	/* CKPOOL_EARLYTIME=1 */
 
 typedef struct deferred_wb {
@@ -920,11 +920,17 @@ static inline int64_t thread_cpu_us(void)
 	return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
 }
 
+/* CKPOOL_DEFER_CLEANUP is on unless set to 0, off or false */
+static bool defer_cleanup_from_env(const char *e)
+{
+	return !(e && (!strcmp(e, "0") || !strcasecmp(e, "off") || !strcasecmp(e, "false")));
+}
 static void atlas_env_init(void)
 {
 	const char *e = getenv("CKPOOL_DEFER_CLEANUP");
 
-	defer_cleanup = e && !strcmp(e, "1");
+	defer_cleanup = defer_cleanup_from_env(e);
+	LOGWARNING("ATLASPOOL: deferred cleanup %s", defer_cleanup ? "ON" : "OFF");
 	e = getenv("CKPOOL_EARLYTIME");
 	earlytime_on = e && !strcmp(e, "1");
 }
@@ -1465,8 +1471,8 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 	deferred_wb_t *aged = NULL;
 	earlytime_t *et = et_cur;
 	bool update_global;
-	/* ATLASPOOL: only the main sdata has a cleanup queue, and only with
-	 * CKPOOL_DEFER_CLEANUP=1; everything else takes the original inline path */
+	/* ATLASPOOL: only the main sdata has a cleanup queue, and only when
+	 * CKPOOL_DEFER_CLEANUP is not 0; everything else takes the original inline path */
 	const bool defer = sdata->cleanupq != NULL;
 	int len, ret, naged = 0;
 
@@ -2169,7 +2175,7 @@ static workbase_t *build_ipc_workbase(void)
  * coinbase, add_base (lock, aging loop, generate_userwbs, purge, send_workinfo),
  * start_to_bhc (block_update start to the "Block hash changed" log), bcast,
  * and the updater thread's CPU time for the whole call.
- * agewalk/clear are inline costs; with CKPOOL_DEFER_CLEANUP=1 they appear in
+ * agewalk/clear are inline costs; by default they appear in
  * the "deferred_done" line instead. */
 static void earlytime_log(sdata_t *sdata, const earlytime_t *et, const bool new_block, const int64_t t_bhc)
 {
