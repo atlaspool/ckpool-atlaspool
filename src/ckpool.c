@@ -459,12 +459,23 @@ retry:
 	} else if (cmdmatch(buf, "restart")) {
 		LOGWARNING("Listener received restart message, attempting handover");
 		send_unix_msg(sockd, "restarting");
-		if (!fork()) {
-			if (!ckpool.handover) {
-				ckpool.initial_args[ckpool.args++] = strdup("-H");
-				ckpool.initial_args[ckpool.args] = NULL;
+		{
+			/* Built before forking, as only async signal safe calls
+			 * are safe in the child of a threaded process */
+			char **argv = ckalloc(sizeof(char *) * (ckpool.args + 2));
+			int n;
+
+			for (n = 0; n < ckpool.args; n++)
+				argv[n] = ckpool.initial_args[n];
+			if (!ckpool.handover)
+				argv[n++] = "-H";
+			argv[n] = NULL;
+			if (!fork()) {
+				execv(argv[0], argv);
+				/* Never carry on as a second pool */
+				_exit(127);
 			}
-			execv(ckpool.initial_args[0], (char *const *)ckpool.initial_args);
+			free(argv);
 		}
 	} else if (cmdmatch(buf, "stratifierstats")) {
 		LOGDEBUG("Listener received stratifierstats request");
@@ -803,11 +814,8 @@ static yyjson_doc *_yyjson_rpc_call(connsock_t *cs, const char *rpc_req, const b
 
 	/* Serialise all calls in case we use cs from multiple threads */
 	cksem_wait(&cs->sem);
-	cs->fd = connect_socket(cs->url, cs->port);
-	if (unlikely(cs->fd < 0)) {
-		ASPRINTF(&warning, "Unable to connect socket to %s:%s in %s", cs->url, cs->port, __func__);
-		goto out;
-	}
+	cs->fd = -1;
+	/* Before connecting, which would go to a default host without them */
 	if (unlikely(!cs->url)) {
 		ASPRINTF(&warning, "No URL in %s", __func__);
 		goto out;
@@ -818,6 +826,11 @@ static yyjson_doc *_yyjson_rpc_call(connsock_t *cs, const char *rpc_req, const b
 	}
 	if (unlikely(!cs->auth)) {
 		ASPRINTF(&warning, "No auth in %s", __func__);
+		goto out;
+	}
+	cs->fd = connect_socket(cs->url, cs->port);
+	if (unlikely(cs->fd < 0)) {
+		ASPRINTF(&warning, "Unable to connect socket to %s:%s in %s", cs->url, cs->port, __func__);
 		goto out;
 	}
 	if (unlikely(!rpc_req)) {
@@ -970,7 +983,13 @@ bool _send_yyjson_msg(connsock_t *cs, yyjson_mut_doc *doc, const char *file, con
 		LOGWARNING("Empty yyjson write in send_yyjson_msg from %s %s:%d", file, func, line);
 		goto out;
 	}
-	LOGDEBUG("Sending json msg: %s", s);
+	/* An upstream authorise has its password */
+	if (ckpool.loglevel >= LOG_DEBUG) {
+		if (strstr(s, "\"mining.authorize\""))
+			LOGDEBUG("Sending json msg: mining.authorize");
+		else
+			LOGDEBUG("Sending json msg: %s", s);
+	}
 	sent = write_socket(cs->fd, s, len);
 	if (sent != (int)len) {
 		LOGNOTICE("Failed to send %d bytes sent %d in send_yyjson_msg", (int)len, sent);
@@ -1021,6 +1040,31 @@ yyjson_doc *yyjson_msg_result(const char *msg, yyjson_val **res_val, yyjson_val 
 
 /* Open the file in path, check if there is a pid in there that still exists
  * and if not, write the pid into that file. */
+/* Anyone else who can write to socket_dir can plant the SV2 keys kept there
+ * by default, link the pid files elsewhere, or replace the control sockets,
+ * and if it was made by someone else, as /tmp/<name> can be, they can do so
+ * whenever they like. */
+static void check_socket_dir(void)
+{
+	char *dir = strdup(ckpool.socket_dir);
+	size_t len = strlen(dir);
+	struct stat st;
+
+	/* Without the trailing slash, so a link is seen as one */
+	while (len > 1 && dir[len - 1] == '/')
+		dir[--len] = '\0';
+	if (lstat(dir, &st))
+		quit(1, "Failed to stat directory %s", dir);
+	if (!S_ISDIR(st.st_mode))
+		quit(1, "Socket directory %s is not a directory", dir);
+	if (st.st_uid != geteuid())
+		quit(1, "Socket directory %s is owned by uid %u, not this user's %u",
+		     dir, (unsigned)st.st_uid, (unsigned)geteuid());
+	if ((st.st_mode & S_IWOTH) || ((st.st_mode & S_IWGRP) && st.st_gid != ckpool.gr_gid))
+		quit(1, "Socket directory %s is writable by other users", dir);
+	free(dir);
+}
+
 static bool write_pid(const char *path, proc_instance_t *pi, const pid_t pid, const pid_t oldpid)
 {
 	FILE *fp;
@@ -1030,10 +1074,16 @@ static bool write_pid(const char *path, proc_instance_t *pi, const pid_t pid, co
 		terminate_oldpid(pi, oldpid);
 	}
 
-	fp = fopen(path, "we");
-	if (!fp) {
-		LOGERR("Failed to open file %s", path);
-		return false;
+	{
+		int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0640);
+
+		fp = fd < 0 ? NULL : fdopen(fd, "w");
+		if (!fp) {
+			LOGERR("Failed to open file %s", path);
+			if (fd >= 0)
+				close(fd);
+			return false;
+		}
 	}
 	fprintf(fp, "%d", pid);
 	fclose(fp);
@@ -1055,6 +1105,9 @@ static void open_process_sock(const proc_instance_t *pi, unixsock_t *us)
 		quit(1, "Failed to open %s socket", pi->sockname);
 	if (chown(us->path, -1, ckpool.gr_gid))
 		quit(1, "Failed to set %s to group id %d", us->path, ckpool.gr_gid);
+	/* Only once it's the right group */
+	if (chmod(us->path, S_IRWXU | S_IRWXG))
+		quit(1, "Failed to give group id %d access to %s", ckpool.gr_gid, us->path);
 }
 
 static void create_process_unixsock(proc_instance_t *pi)
@@ -1065,22 +1118,31 @@ static void create_process_unixsock(proc_instance_t *pi)
 	open_process_sock(pi, us);
 }
 
+/* Allocated, as socket_dir is any length it's given as */
+static char *namepid_path(const proc_instance_t *pi)
+{
+	char *path;
+
+	ASPRINTF(&path, "%s%s.pid", ckpool.socket_dir, pi->processname);
+	return path;
+}
+
 static void write_namepid(proc_instance_t *pi)
 {
-	char s[256];
+	char *s = namepid_path(pi);
 
 	pi->pid = getpid();
-	sprintf(s, "%s%s.pid", ckpool.socket_dir, pi->processname);
 	if (!write_pid(s, pi, pi->pid, pi->oldpid))
 		quit(1, "Failed to write %s pid %d", pi->processname, pi->pid);
+	free(s);
 }
 
 static void rm_namepid(const proc_instance_t *pi)
 {
-	char s[256];
+	char *s = namepid_path(pi);
 
-	sprintf(s, "%s%s.pid", ckpool.socket_dir, pi->processname);
 	unlink(s);
+	free(s);
 }
 
 static void launch_logger(void)
@@ -1397,6 +1459,7 @@ static void parse_proxies(yyjson_val *arr_val, const int arr_size)
 	ckpool.proxyauth = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxypass = ckzalloc(sizeof(char *) * arr_size);
 	ckpool.proxyjds = ckzalloc(sizeof(char *) * arr_size);
+	ckpool.proxyjds_count = arr_size;
 	for (i = 0; i < arr_size; i++) {
 		val = yyjson_arr_get(arr_val, i);
 		json_get_configstring(&ckpool.proxyurl[i], val, "url");
@@ -1831,6 +1894,9 @@ static void parse_config(void)
 	}
 	yyjson_obj_get_string(&ckpool.sv2_authority_key, json_conf, "sv2_authority_key");
 	yyjson_obj_get_string(&ckpool.sv2_static_key, json_conf, "sv2_static_key");
+	yyjson_obj_get_int(&ckpool.sv2_max_channels, json_conf, "sv2_max_channels");
+	yyjson_obj_get_int(&ckpool.sv2_max_source_channels, json_conf,
+			   "sv2_max_source_channels");
 	/*
 	 * SV2 *server* listen (sv2url / sv2jdurl) is pool or btcsolo only.
 	 * Proxy, userproxy, passthrough, node, and redirector all set
@@ -1853,11 +1919,10 @@ static void parse_config(void)
 
 static void manage_old_instance(proc_instance_t *pi)
 {
+	char *path = namepid_path(pi);
 	struct stat statbuf;
-	char path[256];
 	FILE *fp;
 
-	sprintf(path, "%s%s.pid", ckpool.socket_dir, pi->processname);
 	if (!stat(path, &statbuf)) {
 		int oldpid, ret;
 
@@ -1872,11 +1937,13 @@ static void manage_old_instance(proc_instance_t *pi)
 			if (ckpool.handover) {
 				LOGINFO("Saving pid to be handled at handover");
 				pi->oldpid = oldpid;
+				free(path);
 				return;
 			}
 			terminate_oldpid(pi, oldpid);
 		}
 	}
+	free(path);
 }
 
 static void prepare_child(proc_instance_t *pi, void *process, char *name)
@@ -2082,6 +2149,9 @@ static void report_config(void)
 	if (ckpool.sv2urls || ckpool.sv2jdurls) {
 		printf("sv2_authority_key = %s\n", ckpool.sv2_authority_key);
 		printf("sv2_static_key = %s\n", ckpool.sv2_static_key);
+		/* 0 = default */
+		printf("sv2_max_channels = %d\n", ckpool.sv2_max_channels);
+		printf("sv2_max_source_channels = %d\n", ckpool.sv2_max_source_channels);
 	}
 #endif
 	printf("upstream = %s\n", ckpool.upstream ? ckpool.upstream : "(none)");
@@ -2143,6 +2213,10 @@ int main(int argc, char **argv)
 				for (j = 0; long_options[j].val; j++) {
 					struct option *jopt = &long_options[j];
 
+					/* Deprecated node and trusted modes are still
+					 * accepted, but not offered */
+					if (jopt->val == 'N' || jopt->val == 't')
+						continue;
 					if (jopt->has_arg) {
 						char *upper = alloca(strlen(jopt->name) + 1);
 						int offset = 0;
@@ -2259,6 +2333,7 @@ int main(int argc, char **argv)
 		ret = mkdir(ckpool.socket_dir, 0750);
 		if (ret && errno != EEXIST)
 			quit(1, "Failed to make directory %s", ckpool.socket_dir);
+		check_socket_dir();
 	}
 
 	parse_config();
@@ -2435,13 +2510,14 @@ int main(int argc, char **argv)
 		quit(1, "Failed to make log directory %s", ckpool.logdir);
 
 	/* Create the user logdir */
-	sprintf(buf, "%s/users", ckpool.logdir);
+	if (snprintf(buf, sizeof(buf), "%s/users", ckpool.logdir) >= (int)sizeof(buf))
+		quit(1, "Log directory %s is too long", ckpool.logdir);
 	ret = mkdir(buf, 0750);
 	if (ret && errno != EEXIST)
 		quit(1, "Failed to make user log directory %s", buf);
 
 	/* Create the pool logdir */
-	sprintf(buf, "%s/pool", ckpool.logdir);
+	snprintf(buf, sizeof(buf), "%s/pool", ckpool.logdir);
 	ret = mkdir(buf, 0750);
 	if (ret && errno != EEXIST)
 		quit(1, "Failed to make pool log directory %s", buf);
@@ -2470,13 +2546,18 @@ int main(int argc, char **argv)
 				sockd = open_unix_client(path);
 				if (sockd < 1)
 					break;
-				if (!send_unix_msg(sockd, getfd))
+				if (!send_unix_msg(sockd, getfd)) {
+					Close(sockd);
 					break;
+				}
 				ckpool.oldconnfd[i] = get_fd(sockd);
 				Close(sockd);
 				sockd = ckpool.oldconnfd[i];
-				if (!sockd)
+				/* None, so this one's bound afresh */
+				if (sockd < 0) {
+					ckpool.oldconnfd[i] = 0;
 					break;
+				}
 				if (url_from_socket(sockd, oldurl, oldport)) {
 					LOGWARNING("Inherited old server socket %d url %s:%s !",
 						   i, oldurl, oldport);

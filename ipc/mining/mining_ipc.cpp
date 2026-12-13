@@ -50,6 +50,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 namespace {
 
@@ -185,6 +186,8 @@ public:
 			have_threads_ = true;
 			connected_.store(true);
 		} catch (const kj::Exception &e) {
+			/* The caps already made hold hooks into client_'s
+			 * RpcSystem, so they have to go before it does */
 			teardown();
 			return false;
 		}
@@ -462,6 +465,12 @@ public:
 	}
 
 	int create_new_block(BlockTemplateHolder **out);
+	void destroy_template(BlockTemplateHolder *h);
+	bool has_templates()
+	{
+		std::lock_guard<std::mutex> lock(holders_mutex_);
+		return !holders_.empty();
+	}
 
 	Mining::Client &mining() { return mining_; }
 
@@ -480,7 +489,9 @@ private:
 		 * socket) on each connect. */
 		auto io = kj::setupAsyncIo();
 		auto &ws = io.waitScope;
-		executor_ = &kj::getCurrentThreadExecutor();
+		/* A reference outlives the loop, after which calls through it
+		 * throw rather than touch a loop that's gone */
+		executor_ = kj::getCurrentThreadExecutor().addRef();
 
 		while (!stop_.load()) {
 			try {
@@ -629,6 +640,11 @@ private:
 	 * the later destruction of a cap dereferences a freed RpcSystem. */
 	void reset_caps()
 	{
+		/* Templates' caps are derived from the same client, so go with
+		 * the rest. Before the connection is shown as lost, so a template
+		 * whose destroy finds it lost can be freed without the service
+		 * thread. */
+		reset_templates();
 		/*
 		 * Clear the flag before the cap it advertises, and never leave the
 		 * two disagreeing: have_mining_ is what every caller — including
@@ -646,6 +662,9 @@ private:
 		server_threadmap_ = mp::ThreadMap::Client(nullptr);
 		our_threadmap_ = mp::ThreadMap::Client(nullptr);
 	}
+
+	/* Drop the caps of every template there is, on the service thread. */
+	void reset_templates();
 
 	void signal_started(bool &signalled)
 	{
@@ -670,7 +689,11 @@ private:
 	std::mutex mutex_;
 	std::condition_variable cv_;
 
-	const kj::Executor *executor_ = nullptr;
+	kj::Own<const kj::Executor> executor_;
+
+	/* Every template not yet destroyed, under holders_mutex_ */
+	std::mutex holders_mutex_;
+	std::unordered_set<BlockTemplateHolder *> holders_;
 
 	Mining::Client mining_{nullptr};
 	mp::ThreadMap::Client our_threadmap_{nullptr};
@@ -679,10 +702,13 @@ private:
 	mp::Thread::Client exec_thread_{nullptr};
 };
 
-/* A template capability, owned by (and only touched on) the service thread. */
+/* A template capability, owned by (and only touched on) the service thread.
+ * Its cap goes with the connection it came from, after which calls on it
+ * fail, and alive is false. */
 struct BlockTemplateHolder {
 	MiningService *svc;
 	BlockTemplate::Client client;
+	bool alive;	/* Under svc->holders_mutex_ */
 };
 
 int MiningService::create_new_block(BlockTemplateHolder **out)
@@ -691,11 +717,56 @@ int MiningService::create_new_block(BlockTemplateHolder **out)
 		auto req = mining_.createNewBlockRequest();
 		fill_context(req.initContext());
 		return req.send().then([this](auto resp) {
-			return new BlockTemplateHolder{ this, resp.getResult() };
+			auto *h = new BlockTemplateHolder{ this, resp.getResult(), true };
+			std::lock_guard<std::mutex> lock(holders_mutex_);
+
+			holders_.insert(h);
+			return h;
 		});
 	});
 	*out = holder;
 	return holder ? 0 : -1;
+}
+
+void MiningService::reset_templates()
+{
+	std::lock_guard<std::mutex> lock(holders_mutex_);
+
+	for (auto *h : holders_) {
+		h->client = BlockTemplate::Client(nullptr);
+		h->alive = false;
+	}
+}
+
+void MiningService::destroy_template(BlockTemplateHolder *h)
+{
+	/* A live cap has to be dropped on the service thread, which releases
+	 * the template server side */
+	try {
+		/* Returning void, not a promise, so nothing is left for the
+		 * loop to settle once h is deleted. A promise is settled on a
+		 * later turn, which a loop exiting meanwhile never runs, and the
+		 * caller would be thrown to below after h had gone. */
+		run([this, h]() {
+			{
+				std::lock_guard<std::mutex> lock(holders_mutex_);
+
+				holders_.erase(h);
+			}
+			delete h;
+		});
+		return;
+	} catch (...) {
+	}
+	/* Its connection has gone, and with it the cap, so it can be freed
+	 * here. A live one can't be, so leak it rather than touch capnp
+	 * state off the service thread. Only if it's still there, should it
+	 * have been deleted before whatever was thrown. */
+	std::lock_guard<std::mutex> lock(holders_mutex_);
+	if (holders_.count(h) && !h->alive) {
+		holders_.erase(h);
+		delete h;
+	}
 }
 
 } // namespace
@@ -778,10 +849,10 @@ void mining_ipc_service_disconnect(mining_ipc_service *svc)
 	auto *service = reinterpret_cast<MiningService *>(svc);
 
 	/* The service thread uses the object until it exits, which it only
-	 * notices between keepalive probes. Rather than free it from under a
-	 * thread that has not exited yet, leave it allocated: this is only
-	 * called as the process shuts down. */
-	if (service && service->shutdown(200))
+	 * notices between keepalive probes, and every template refers to it
+	 * until destroyed. Rather than free it from under either, leave it
+	 * allocated: this is only called as the process shuts down. */
+	if (service && service->shutdown(200) && !service->has_templates())
 		delete service;
 }
 
@@ -1010,15 +1081,8 @@ void mining_block_template_destroy(mining_block_template *t)
 		return;
 	auto *h = reinterpret_cast<BlockTemplateHolder *>(t);
 	try {
-		/* The capability must be dropped on the service thread; dropping it
-		 * releases the template server-side via capnp reference counting. */
-		h->svc->run([h]() -> kj::Promise<void> {
-			delete h;
-			return kj::READY_NOW;
-		});
+		h->svc->destroy_template(h);
 	} catch (...) {
-		/* If the service thread is gone we cannot free it cleanly; leak
-		 * rather than risk touching capnp state off-thread. */
 	}
 }
 

@@ -7,6 +7,10 @@ ckpool_t ckpool;
 
 void logmsg(int __maybe_unused level, const char __maybe_unused *fmt, ...) {}
 void sv2_jdc_template_put(struct sv2_jdc_template __maybe_unused *t) {}
+void sv2_jdc_pool_tip_clear(int __maybe_unused proxy_id) {}
+void sv2_noise_session_free(sv2_noise_session_t __maybe_unused *s) {}
+/* Notifies made here have no job id */
+void yyjson_mut_doc_free(yyjson_mut_doc *doc) { assert(!doc); }
 
 int main(void)
 {
@@ -108,5 +112,57 @@ int main(void)
 		sv2_proxy_invalidate_jobs(&sp, NULL);
 	}
 	puts("sv2_proxy_jobs: all OK");
+	/* A reconnect must never bring back a layout generation a custom job
+	 * built on the old connection could match */
+	{
+		proxy_instance_t proxi = {0};
+		struct sv2_proxy *rp = ckzalloc(sizeof(*rp));
+
+		mutex_init(&rp->send_lock);
+		proxi.sv2p = rp;
+		proxi.subid = 1;
+		rp->layout_gen = 5;
+		rp->channel_open = true;
+		sv2_proxy_reset(&proxi);
+		assert(rp->layout_gen == 6 && !rp->channel_open);
+		dealloc(rp);
+	}
+	/* Each upstream's notifies are capped on their own, so one sending
+	 * notify after notify can't push out another's current work */
+	{
+		proxy_instance_t a = {0}, b = {0};
+		notify_instance_t *ni, *kept;
+		gdata_t g = {0};
+		int64_t id;
+		int i;
+
+		mutex_init(&g.notify_lock);
+		a.id = b.id = 1;
+		b.subid = 1;
+		kept = ckzalloc(sizeof(*kept));
+		kept->notify_time = time(NULL);
+		add_notify(&g, &b, kept);
+		id = kept->id64;
+		for (i = 0; i < MAX_WORKBASES + 5; i++) {
+			ni = ckzalloc(sizeof(*ni));
+			ni->notify_time = time(NULL);
+			add_notify(&g, &a, ni);
+		}
+		HASH_FIND_I64(g.notify_instances, &id, ni);
+		assert(ni == kept && kept->source->count == 1);
+		assert(HASH_COUNT(g.notify_instances) == MAX_WORKBASES + 1);
+		assert(HASH_COUNT(g.notify_sources) == 2);
+		/* Its oldest went, not its newest */
+		id = g.proxy_notify_id - MAX_WORKBASES;
+		HASH_FIND_I64(g.notify_instances, &id, ni);
+		assert(ni);
+		id--;
+		HASH_FIND_I64(g.notify_instances, &id, ni);
+		assert(!ni);
+		/* Aging takes all but the last two, and their sources with them */
+		age_notifies(&g, time(NULL) + 601);
+		assert(HASH_COUNT(g.notify_instances) == 2);
+		assert(HASH_COUNT(g.notify_sources) == 1);
+	}
 	return 0;
 }

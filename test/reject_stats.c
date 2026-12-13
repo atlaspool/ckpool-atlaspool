@@ -11,6 +11,13 @@
 
 #include "../src/stratifier.c"
 
+/* Freeing a proxy can free workbases, of which these have none */
+ckpool_t ckpool;
+#ifdef HAVE_CAPNP
+void mining_block_template_destroy(mining_block_template __maybe_unused *t) { abort(); }
+#endif
+void yyjson_mut_doc_free(yyjson_mut_doc __maybe_unused *doc) { abort(); }
+
 static void test_client_rejects(void)
 {
 	stratum_instance_t client = {0}, other = {0}, highdiff = {0}, sv2 = {0};
@@ -128,6 +135,98 @@ static void test_queued_custom_tip(void)
 }
 #endif
 
+/* A reaped parent outlives its reaped subproxies, which refer to it */
+static void test_proxy_graveyard(void)
+{
+	proxy_t *parent = ckzalloc(sizeof(*parent));
+	proxy_t *sub = ckzalloc(sizeof(*sub));
+	sdata_t sd = {0};
+	time_t now = time(NULL);
+
+	parent->parent = sub->parent = parent;
+	sub->subid = 1;
+	parent->buried_subs = 1;
+	/* A client bound to the subproxy as it was reaped keeps it */
+	sub->bound_clients = 1;
+	bury_proxy(&sd, sub, now - PROXY_BURY_SECS);
+	bury_proxy(&sd, parent, now - PROXY_BURY_SECS);
+	free_buried_proxies(&sd, now);
+	assert(sd.graveyard == sub && sub->next == parent && !parent->next);
+	sub->bound_clients = 0;
+	free_buried_proxies(&sd, now);
+	assert(!sd.graveyard);
+}
+
+/* A worker given to a user found before it was buried goes with it */
+static void test_buried_user_workers(void)
+{
+	user_instance_t *user = ckzalloc(sizeof(*user));
+	sdata_t sd = {0};
+
+	cklock_init(&sd.instance_lock);
+	__create_worker(user, "user.worker");
+	__create_worker(user, "user.other");
+	user->buried = true;
+	user->buried_at = time(NULL) - RECORD_BURY_SECS;
+	sd.dead_users = user;
+	free_buried_records(&sd);
+	assert(!sd.dead_users);
+}
+
+/* An authorise queued behind one that failed once its client had a user, as
+ * when both arrive in one read, must not have it added to a user again */
+static void test_queued_authorise(void)
+{
+	stratum_instance_t *client = ckzalloc(sizeof(*client));
+	user_instance_t user = {0};
+	sdata_t sd = {0};
+
+	cklock_init(&sd.instance_lock);
+	client->id = 42;
+	HASH_ADD_I64(sd.stratum_instances, id, client);
+	assert(preauth_ref_instance_by_id(&sd, 42) == client);
+	assert(client->authorising && client->ref == 1);
+	/* A user mismatch on a userproxy, or a throttled user */
+	client->user_instance = &user;
+	DL_APPEND2(user.clients, client, user_prev, user_next);
+	client->reject = 3;
+	client->authorising = false;
+	assert(!preauth_ref_instance_by_id(&sd, 42));
+	assert(!client->authorising && client->ref == 1);
+	/* No user could be made for it */
+	client->user_instance = NULL;
+	assert(!preauth_ref_instance_by_id(&sd, 42));
+	/* On a user however its authorise failed */
+	client->reject = 0;
+	client->user_instance = &user;
+	assert(!preauth_ref_instance_by_id(&sd, 42));
+	assert(user.clients == client && !client->user_next);
+	HASH_DEL(sd.stratum_instances, client);
+	free(client);
+	cklock_destroy(&sd.instance_lock);
+}
+
+/* A diff change applies from the next workbase, so a share on the current one
+ * is still held to the old diff, whether the stratifier numbers workbases or a
+ * proxy's upstream does */
+static void test_diff_change_job(void)
+{
+	sdata_t sd = {0};
+	int64_t current = 19;
+
+	/* The stratifier's workbase_id is the next one's */
+	ckpool.proxy = false;
+	sd.workbase_id = current + 1;
+	assert(current < next_workbase_id(&sd));
+	assert(!(current + 1 < next_workbase_id(&sd)));
+	/* A proxy's is the latest one's, received from upstream */
+	ckpool.proxy = true;
+	sd.workbase_id = current;
+	assert(current < next_workbase_id(&sd));
+	assert(!(current + 1 < next_workbase_id(&sd)));
+	ckpool.proxy = false;
+}
+
 int main(void)
 {
 	int64_t pending = 0, total = 0;
@@ -170,6 +269,10 @@ int main(void)
 	/* A block reset starts a fresh counter. */
 	total = 0;
 	assert(add_rejects(total, 42) == 42);
+	test_proxy_graveyard();
+	test_buried_user_workers();
+	test_queued_authorise();
+	test_diff_change_job();
 	puts("reject_stats: all OK");
 	return 0;
 }

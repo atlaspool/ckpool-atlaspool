@@ -15,9 +15,9 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
-#include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <float.h>
 #ifdef __GLIBC__
 #include <malloc.h>
 #endif
@@ -166,6 +166,8 @@ struct user_instance {
 
 	/* A linked list of all connected workers of this user */
 	worker_instance_t *worker_instances;
+	/* The same workers by workername */
+	worker_instance_t *worker_hash;
 
 	int workers;
 	int remote_workers;
@@ -193,10 +195,16 @@ struct user_instance {
 	time_t failed_authtime; /* Last time this username failed to authorise */
 	int auth_backoff; /* How long to reject any auth attempts since last failure */
 	bool throttled; /* Have we begun rejecting auth attempts */
+
+	/* No longer found, to be freed once nothing can still have it */
+	bool buried;
+	time_t buried_at;
+	user_instance_t *dead_next;
 };
 
 /* Combined data from workers with the same workername */
 struct worker_instance {
+	UT_hash_handle hh; /* In its user's worker_hash */
 	user_instance_t *user_instance;
 	char *workername;
 
@@ -230,6 +238,11 @@ struct worker_instance {
 
 	bool idle;
 	bool notified_idle;
+
+	/* No longer found, to be freed once nothing can still have it */
+	bool buried;
+	time_t buried_at;
+	worker_instance_t *dead_next;
 };
 
 typedef struct stratifier_data sdata_t;
@@ -294,6 +307,12 @@ struct stratum_instance {
 	char address[INET6_ADDRSTRLEN];
 	bool node; /* Is this a mining node */
 	bool subscribed;
+	/* Between a subscribe starting and its client getting its first work,
+	 * protected by instance_lock */
+	bool subscribing;
+	/* An authorise that arrived before subscribing finished, held for it.
+	 * Protected by instance_lock */
+	json_params_t *pending_auth;
 	bool authorising; /* In progress, protected by instance_lock */
 	bool authorised;
 	bool dropped;
@@ -357,8 +376,10 @@ typedef struct share share_t;
 struct proxy_base {
 	UT_hash_handle hh;
 	UT_hash_handle sh; /* For subproxy hashlist */
-	proxy_t *next; /* For retired subproxies */
+	proxy_t *next; /* For the graveyard */
 	proxy_t *prev;
+	time_t buried;	/* When it went in the graveyard */
+	int buried_subs; /* Its subproxies there, which refer to it */
 	int id;
 	int subid;
 
@@ -404,6 +425,7 @@ typedef struct session session_t;
 
 struct session {
 	UT_hash_handle hh;
+	session_t *prev, *next;	/* sdata->session_list, oldest first */
 	int session_id;
 	uint64_t enonce1_64;
 	int64_t client_id;
@@ -520,8 +542,15 @@ struct stratifier_data {
 	int64_t disconnected_generated;
 	int64_t userwbs_generated;
 	session_t *disconnected_sessions;
+	/* The same sessions in the order they were added, so aging them only
+	 * has to look at the oldest */
+	session_t *session_list;
 
 	user_instance_t *user_instances;
+	/* Users and workers that never had a share accepted, buried when their
+	 * last client went, under instance_lock */
+	user_instance_t *dead_users;
+	worker_instance_t *dead_workers;
 
 	/* Protects both stratum and user instances */
 	cklock_t instance_lock;
@@ -534,6 +563,9 @@ struct stratifier_data {
 	int proxy_count; /* Total proxies generated (not necessarily still alive) */
 	proxy_t *proxy; /* Current proxy in use */
 	proxy_t *proxies; /* Hashlist of all proxies */
+	/* Reaped proxies, no longer found but freed only once no thread that
+	 * found them before can still be using them */
+	proxy_t *graveyard;
 	mutex_t proxy_lock; /* Protects all proxy data */
 	proxy_t *subproxy; /* Which subproxy this sdata belongs to in proxy mode */
 };
@@ -1017,8 +1049,11 @@ static int purge_shares_sliced(sdata_t *sdata, const int slice, const int64_t *i
 }
 
 /* Remove the userwbs of every id in ids from all users in one pass of the user
- * table, slice users at a time. Users are never removed, so the cursor stays
- * valid across lock drops. */
+ * table, slice users at a time. Upstream buries (HASH_DELs) users that never had
+ * a share accepted and frees them RECORD_BURY_SECS later, so a cursor held across
+ * a lock drop can have been buried, though its memory is still valid. Such a
+ * cursor's hh.next can't be trusted, so the pass restarts from the head instead;
+ * clearing is idempotent. A buried user frees its own userwbs. */
 static void clear_userwbs_sliced(sdata_t *sdata, const int64_t *ids, const int nids,
 				 const int slice, cleanup_stats_t *cs)
 {
@@ -1030,6 +1065,8 @@ static void clear_userwbs_sliced(sdata_t *sdata, const int64_t *ids, const int n
 		int n = 0, i;
 
 		ck_wlock(&sdata->instance_lock);
+		if (!first && cursor->buried)
+			first = true;
 		instance = first ? sdata->user_instances : cursor;
 		first = false;
 		while (instance && (!slice || n < slice)) {
@@ -1564,8 +1601,10 @@ static void add_base(sdata_t *sdata, workbase_t *wb, bool *new_block)
 			continue;
 		if (tmp->readcount)
 			continue;
-		/*  Age old workbases older than 10 minutes old */
-		if (tmp->gentime.tv_sec < wb->gentime.tv_sec - 600) {
+		/* Age old workbases older than 10 minutes old, and the oldest
+		 * of any more than an upstream flooding work could make */
+		if (tmp->gentime.tv_sec < wb->gentime.tv_sec - 600 ||
+		    HASH_COUNT(sdata->workbases) > MAX_WORKBASES) {
 			HASH_DEL(sdata->workbases, tmp);
 			if (defer) {
 				/* ATLASPOOL: unlinked, so nothing can look it up any more. Its
@@ -3161,6 +3200,8 @@ static void __kill_instance(sdata_t *sdata, stratum_instance_t *client)
 	free(client->workername);
 	free(client->password);
 	free(client->useragent);
+	if (client->pending_auth)
+		discard_json_params(client->pending_auth);
 	memset(client, 0, sizeof(stratum_instance_t));
 	DL_APPEND2(sdata->recycled_instances, client, recycled_prev, recycled_next);
 }
@@ -3183,19 +3224,24 @@ static void __dec_worker(sdata_t *sdata, user_instance_t *user, worker_instance_
 	worker->instance_count--;
 }
 
+/* Caller holds instance_lock */
+static void __del_session(sdata_t *sdata, session_t *session)
+{
+	HASH_DEL(sdata->disconnected_sessions, session);
+	DL_DELETE(sdata->session_list, session);
+	dealloc(session);
+	sdata->stats.disconnected--;
+}
+
 static void __disconnect_session(sdata_t *sdata, const stratum_instance_t *client)
 {
 	time_t now_t = time(NULL);
-	session_t *session, *tmp;
+	session_t *session;
 
-	/* Opportunity to age old sessions */
-	HASH_ITER(hh, sdata->disconnected_sessions, session, tmp) {
-		if (now_t - session->added > 600) {
-			HASH_DEL(sdata->disconnected_sessions, session);
-			dealloc(session);
-			sdata->stats.disconnected--;
-		}
-	}
+	/* Opportunity to age old sessions, without looking at every one under
+	 * this lock for each disconnect */
+	while ((session = sdata->session_list) && now_t - session->added > 600)
+		__del_session(sdata, session);
 
 	if (!client->enonce1_64 || !client->user_instance || !client->authorised)
 		return;
@@ -3210,11 +3256,99 @@ static void __disconnect_session(sdata_t *sdata, const stratum_instance_t *clien
 	session->added = now_t;
 	strcpy(session->address, client->address);
 	HASH_ADD_INT(sdata->disconnected_sessions, session_id, session);
+	DL_APPEND(sdata->session_list, session);
 	sdata->stats.disconnected++;
 	sdata->disconnected_generated++;
 }
 
 static void __dec_subclients(sdata_t *sdata, const stratum_instance_t *client);
+
+/* Seconds a buried user or worker is kept before being freed, far longer than
+ * anything that found it, or a dropped client of it, holds it */
+#define RECORD_BURY_SECS	120
+
+/* Users and workers are permanent records, but one that has never had a share
+ * accepted has nothing worth keeping, and an authorise with a new name makes
+ * one, so once its last client goes it's buried: no longer found, and freed
+ * later, as lookups and a dropped client's last users hold it unlocked. Caller
+ * holds instance_lock. */
+static void __bury_worker(sdata_t *sdata, user_instance_t *user, worker_instance_t *worker)
+{
+	if (!worker || worker->buried || worker->instance_count || worker->shares ||
+	    worker->last_share.tv_sec)
+		return;
+	DL_DELETE(user->worker_instances, worker);
+	HASH_DELETE(hh, user->worker_hash, worker);
+	worker->buried = true;
+	worker->buried_at = time(NULL);
+	worker->dead_next = sdata->dead_workers;
+	sdata->dead_workers = worker;
+}
+
+/* As above, once it has no workers left either. A userproxy user keeps its
+ * id, which its own upstream proxy is known by, and one that failed to
+ * authorise keeps the backoff that throttles it. */
+static void __bury_user(sdata_t *sdata, user_instance_t *user)
+{
+	if (ckpool.userproxy || user->buried || user->clients || user->worker_instances ||
+	    user->shares || user->last_share.tv_sec || user->remote_workers ||
+	    user->failed_authtime)
+		return;
+	HASH_DEL(sdata->user_instances, user);
+	user->buried = true;
+	user->buried_at = time(NULL);
+	user->dead_next = sdata->dead_users;
+	sdata->dead_users = user;
+}
+
+/* Free buried users and workers once nothing can still have them */
+static void free_buried_records(sdata_t *sdata)
+{
+	user_instance_t *user, **upp;
+	worker_instance_t *worker, **wpp;
+	time_t now = time(NULL);
+
+	ck_wlock(&sdata->instance_lock);
+	for (wpp = &sdata->dead_workers; (worker = *wpp); ) {
+		if (now - worker->buried_at < RECORD_BURY_SECS) {
+			wpp = &worker->dead_next;
+			continue;
+		}
+		*wpp = worker->dead_next;
+		free(worker->workername);
+		free(worker->useragent); /* ATLASPOOL #3 */
+		free(worker);
+	}
+	for (upp = &sdata->dead_users; (user = *upp); ) {
+		worker_instance_t *wtmp;
+		struct userwb *userwb, *tmp;
+
+		if (now - user->buried_at < RECORD_BURY_SECS) {
+			upp = &user->dead_next;
+			continue;
+		}
+		*upp = user->dead_next;
+		/* A lookup that found it before it was buried can still give
+		 * it a worker, which nothing else would free. One buried
+		 * itself is no longer on it. */
+		HASH_CLEAR(hh, user->worker_hash);
+		DL_FOREACH_SAFE(user->worker_instances, worker, wtmp) {
+			DL_DELETE(user->worker_instances, worker);
+			free(worker->workername);
+			free(worker->useragent); /* ATLASPOOL #3 */
+			free(worker);
+		}
+		HASH_ITER(hh, user->userwbs, userwb, tmp) {
+			HASH_DEL(user->userwbs, userwb);
+			free(userwb->coinb2bin);
+			free(userwb->coinb2);
+			free(userwb);
+		}
+		free(user->secondaryuserid);
+		free(user);
+	}
+	ck_wunlock(&sdata->instance_lock);
+}
 
 /* Removes a client instance we know is on the stratum_instances list and from
  * the user client list if it's been placed on it */
@@ -3227,6 +3361,10 @@ static void __del_client(sdata_t *sdata, stratum_instance_t *client)
 	if (user) {
 		DL_DELETE2(user->clients, client, user_prev, user_next );
 		__dec_worker(sdata, user, client->worker_instance);
+		if (!client->remote) {
+			__bury_worker(sdata, user, client->worker_instance);
+			__bury_user(sdata, user);
+		}
 	}
 }
 
@@ -4124,7 +4262,10 @@ static void update_diff(const char *cmd)
 	}
 
 	/* We only really care about integer diffs so clamp the lower limit to
-	 * 1 or it will round down to zero. */
+	 * 1 or it will round down to zero. Bound it above as suggest_diff does,
+	 * as it ends up converted to int64_t, which fails fatally if it can't. */
+	if (unlikely(!isfinite(diff) || diff > 1e18))
+		diff = 1e18;
 	if (unlikely(diff < 1))
 		diff = 1;
 
@@ -4222,12 +4363,48 @@ static bool free_proxy(proxy_t *proxy)
 	return true;
 }
 
+/* Seconds a reaped proxy is kept before being freed, far longer than anything
+ * that found it before it was reaped holds it */
+#define PROXY_BURY_SECS	60
+
+/* Caller holds proxy_lock, and has unhashed proxy so it can't be found again.
+ * Lookups hand out proxies without a reference, so it isn't freed yet. */
+static void bury_proxy(sdata_t *sdata, proxy_t *proxy, const time_t now)
+{
+	proxy->buried = now;
+	DL_APPEND(sdata->graveyard, proxy);
+}
+
+/* Caller holds proxy_lock. Free proxies buried long enough ago, unless a
+ * client was bound to one as it was reaped or its workbases are in use. A
+ * parent stays till its subproxies there have gone, as they and their
+ * clients refer to it. */
+static void free_buried_proxies(sdata_t *sdata, const time_t now)
+{
+	proxy_t *proxy, *tmp;
+
+	DL_FOREACH_SAFE(sdata->graveyard, proxy, tmp) {
+		proxy_t *parent = proxy->parent;
+
+		if (now - proxy->buried < PROXY_BURY_SECS || proxy->bound_clients ||
+		    proxy->buried_subs)
+			continue;
+		DL_DELETE(sdata->graveyard, proxy);
+		if (!free_proxy(proxy)) {
+			proxy->buried = now;
+			DL_APPEND(sdata->graveyard, proxy);
+		} else if (parent && parent != proxy)
+			parent->buried_subs--;
+	}
+}
+
 /* Remove subproxies that are flagged dead. Then see if there
  * are any retired proxies that no longer have any other subproxies and reap
  * those. */
 static void reap_proxies(sdata_t *sdata)
 {
 	proxy_t *proxy, *proxytmp, *subproxy, *subtmp;
+	time_t now = time(NULL);
 	int dead = 0;
 
 	if (!ckpool.proxy)
@@ -4257,15 +4434,11 @@ static void reap_proxies(sdata_t *sdata)
 					   subproxy->id, subproxy->subid);
 				continue;
 			}
-			/* Unlink first so concurrent lookups miss it; re-add if
-			 * free_proxy defers because workbases are still held. */
+			/* Unlink so lookups miss it from now on */
 			HASH_DELETE(sh, proxy->subproxies, subproxy);
 			proxy->subproxy_count--;
-			if (!free_proxy(subproxy)) {
-				HASH_ADD(sh, proxy->subproxies, subid, sizeof(int), subproxy);
-				proxy->subproxy_count++;
-				continue;
-			}
+			proxy->buried_subs++;
+			bury_proxy(sdata, subproxy, now);
 			dead++;
 		}
 		/* Should we reap the parent proxy too?*/
@@ -4275,14 +4448,9 @@ static void reap_proxies(sdata_t *sdata)
 			sdata->proxy = NULL;
 		HASH_DELETE(sh, proxy->subproxies, proxy);
 		HASH_DELETE(hh, sdata->proxies, proxy);
-		if (!free_proxy(proxy)) {
-			/* Parent cannot die while workbases busy — put back. */
-			HASH_ADD_INT(sdata->proxies, id, proxy);
-			HASH_ADD(sh, proxy->subproxies, subid, sizeof(int), proxy);
-			if (!sdata->proxy && proxy->global && !proxy->dead)
-				sdata->proxy = proxy;
-		}
+		bury_proxy(sdata, proxy, now);
 	}
+	free_buried_proxies(sdata, now);
 	mutex_unlock(&sdata->proxy_lock);
 
 	if (dead)
@@ -4551,11 +4719,9 @@ static uint64_t disconnected_sessionid_exists(sdata_t *sdata, const int session_
 	HASH_FIND_INT(sdata->disconnected_sessions, &session_id, session);
 	if (!session)
 		goto out_unlock;
-	HASH_DEL(sdata->disconnected_sessions, session);
-	sdata->stats.disconnected--;
 	ret = session->enonce1_64;
 	old_id = session->client_id;
-	dealloc(session);
+	__del_session(sdata, session);
 out_unlock:
 	ck_wunlock(&sdata->instance_lock);
 
@@ -4752,9 +4918,12 @@ static void stratum_broadcast(sdata_t *sdata, yyjson_mut_doc *doc, const int msg
 
 		client_msg = ckalloc(sizeof(ckmsg_t));
 		msg = ckzalloc(sizeof(smsg_t));
-		if (subclient(client->id))
-			yyjson_mut_obj_add_str(doc, root, "node.method", stratum_msgs[msg_type]);
 		msg->doc = yyjson_mut_doc_mut_copy(doc, &ckyyalc);
+		/* Only on this copy: added to doc, every later copy would carry
+		 * one more for each subclient before it */
+		if (subclient(client->id))
+			yyjson_mut_obj_add_str(msg->doc, yyjson_mut_doc_get_root(msg->doc),
+					       "node.method", stratum_msgs[msg_type]);
 		msg->client_id = client->id;
 		client_msg->data = msg;
 		DL_APPEND(bulk_send, client_msg);
@@ -5076,6 +5245,7 @@ static void block_solve(yyjson_mut_doc *doc)
 	free(msg);
 
 	free(workername);
+	free(protocol);
 
 	block_share_summary(sdata);
 	reset_bestshares(sdata);
@@ -5375,7 +5545,9 @@ static void workerclients(sdata_t *sdata, const char *buf, int *sockd)
 
 	ck_rlock(&sdata->instance_lock);
 	DL_FOREACH2(user->clients, client, user_next) {
-		if (strcmp(client->workername, workername))
+		/* Set only after generate_user() puts it on the user's list,
+		 * and never on a userproxy client authorising as another user */
+		if (!client->workername || strcmp(client->workername, workername))
 			continue;
 		yyjson_mut_arr_add_int(doc, client_arr, client->id);
 	}
@@ -5640,7 +5812,9 @@ static void worker_clientinfo(sdata_t *sdata, const char *buf, int *sockd)
 
 	ck_rlock(&sdata->instance_lock);
 	DL_FOREACH2(user->clients, client, user_next) {
-		if (strcmp(client->workername, workername))
+		/* Set only after generate_user() puts it on the user's list,
+		 * and never on a userproxy client authorising as another user */
+		if (!client->workername || strcmp(client->workername, workername))
 			continue;
 		yyjson_mut_arr_append(client_arr, clientinfo(doc, client));
 	}
@@ -5875,6 +6049,7 @@ retry:
 		LOGDEBUG("Stratifier received stats request");
 		msg = stratifier_stats(sdata);
 		send_unix_msg(umsg->sockd, msg);
+		dealloc(msg);
 		goto retry;
 	}
 	/* Parse API commands here to return a message to sockd */
@@ -5891,31 +6066,31 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "getclient")) {
-		getclient(sdata, buf + 10, &umsg->sockd);
+		getclient(sdata, cmdarg(buf, "getclient"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getuser")) {
-		getuser(sdata, buf + 8, &umsg->sockd);
+		getuser(sdata, cmdarg(buf, "getuser"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getworker")) {
-		getworker(sdata, buf + 10, &umsg->sockd);
+		getworker(sdata, cmdarg(buf, "getworker"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "userclients")) {
-		userclients(sdata, buf + 12, &umsg->sockd);
+		userclients(sdata, cmdarg(buf, "userclients"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "workerclients")) {
-		workerclients(sdata, buf + 14, &umsg->sockd);
+		workerclients(sdata, cmdarg(buf, "workerclients"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "getproxy")) {
-		getproxy(sdata, buf + 9, &umsg->sockd);
+		getproxy(sdata, cmdarg(buf, "getproxy"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "setproxy")) {
-		setproxy(sdata, buf + 9, &umsg->sockd);
+		setproxy(sdata, cmdarg(buf, "setproxy"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "poolstats")) {
@@ -5923,11 +6098,11 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "proxyinfo")) {
-		proxyinfo(sdata, buf + 10, &umsg->sockd);
+		proxyinfo(sdata, cmdarg(buf, "proxyinfo"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf, "ucinfo")) {
-		user_clientinfo(sdata, buf + 7, &umsg->sockd);
+		user_clientinfo(sdata, cmdarg(buf, "ucinfo"), &umsg->sockd);
 		goto retry;
 	}
 	if (cmdmatch(buf,"uptime")) {
@@ -5935,7 +6110,7 @@ retry:
 		goto retry;
 	}
 	if (cmdmatch(buf, "wcinfo")) {
-		worker_clientinfo(sdata, buf + 7, &umsg->sockd);
+		worker_clientinfo(sdata, cmdarg(buf, "wcinfo"), &umsg->sockd);
 		goto retry;
 	}
 
@@ -6002,7 +6177,14 @@ static void *blockupdate(void __maybe_unused *arg)
 			case GETBEST_SUCCESS:
 				if (strcmp(hash, sdata->lastswaphash)) {
 					update_base(sdata, GEN_PRIORITY);
-					break;
+					/* That only queues the update. Wait for it
+					 * to finish before polling again, or the
+					 * same block is seen as new until then, and
+					 * a second update queued for it. Then poll at
+					 * the usual pace, which also paces retries if
+					 * it didn't take up the new block. */
+					cksem_wait(&sdata->update_sem);
+					cksem_post(&sdata->update_sem);
 				}
 				fallthrough;
 			case GETBEST_FAILED:
@@ -6072,6 +6254,13 @@ static bool new_enonce1(sdata_t *ckp_sdata, sdata_t *sdata, stratum_instance_t *
 	 * left depending on nonce2 length, we'll always get a changing value
 	 * for every next client.*/
 	ck_wlock(&ckp_sdata->instance_lock);
+	/* Checked again where clients is changed, as subscribes are handled
+	 * on several threads, or more than max_clients could get one */
+	if (proxy && proxy->clients >= proxy->max_clients) {
+		ck_wunlock(&ckp_sdata->instance_lock);
+		LOGWARNING("Proxy reached max clients %"PRId64, proxy->max_clients);
+		return false;
+	}
 	enonce1 = le64toh(ckp_sdata->enonce1_64);
 	enonce1++;
 	client->enonce1_64 = ckp_sdata->enonce1_64 = htole64(enonce1);
@@ -6154,7 +6343,8 @@ static sdata_t *select_sdata(sdata_t *ckp_sdata, const int userid)
 		return NULL;
 	}
 	if (!userid) {
-		if (best->id != global->id || current_headroom(ckp_sdata, &proxy) < 2)
+		/* There may be no current global proxy at all */
+		if (global && (best->id != global->id || current_headroom(ckp_sdata, &proxy) < 2))
 			generator_recruit(global->id, 1);
 	} else {
 		if (best_userproxy_headroom(ckp_sdata, userid) < 2)
@@ -6190,10 +6380,8 @@ static int userid_from_sessionid(sdata_t *sdata, const int session_id)
 	HASH_FIND_INT(sdata->disconnected_sessions, &session_id, session);
 	if (!session)
 		goto out_unlock;
-	HASH_DEL(sdata->disconnected_sessions, session);
-	sdata->stats.disconnected--;
 	ret = session->userid;
-	dealloc(session);
+	__del_session(sdata, session);
 out_unlock:
 	ck_wunlock(&sdata->instance_lock);
 
@@ -6216,9 +6404,7 @@ static int userid_from_sessionip(sdata_t *sdata, const char *address)
 	}
 	if (ret == -1)
 		goto out_unlock;
-	HASH_DEL(sdata->disconnected_sessions, session);
-	sdata->stats.disconnected--;
-	dealloc(session);
+	__del_session(sdata, session);
 out_unlock:
 	ck_wunlock(&sdata->instance_lock);
 
@@ -6266,10 +6452,14 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 		const char *buf;
 
 		buf = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 0));
-		if (buf && strlen(buf))
-			client->useragent = strdup(buf);
-		else
-			client->useragent = ckzalloc(1); // Set to ""
+		/* A subscribe that failed after this left it set, and other
+		 * threads may be reading it, so a retry keeps the first */
+		if (!client->useragent) {
+			if (buf && strlen(buf))
+				client->useragent = strdup(buf);
+			else
+				client->useragent = ckzalloc(1); // Set to ""
+		}
 		if (arr_size > 1) {
 			/* This would be the session id for reconnect, it will
 			 * not work for clients on a proxied connection. */
@@ -6287,7 +6477,7 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 				ck_runlock(&ckp_sdata->workbase_lock);
 			}
 		}
-	} else
+	} else if (!client->useragent)
 		client->useragent = ckzalloc(1);
 
 	/* Whitelist cgminer based clients to receive stratum messages */
@@ -6322,7 +6512,14 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 
 	client->sdata = sdata;
 	if (ckpool.proxy) {
-		LOGINFO("Current %d, selecting proxy %d:%d for client %s", ckp_sdata->proxy->id,
+		int current = -1;
+
+		/* The current proxy can be changed, or be none, at any time */
+		mutex_lock(&ckp_sdata->proxy_lock);
+		if (ckp_sdata->proxy)
+			current = ckp_sdata->proxy->id;
+		mutex_unlock(&ckp_sdata->proxy_lock);
+		LOGINFO("Current %d, selecting proxy %d:%d for client %s", current,
 			sdata->subproxy->id, sdata->subproxy->subid, client->identity);
 	}
 
@@ -6331,7 +6528,7 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 		if (!new_enonce1(ckp_sdata, sdata, client)) {
 			stratum_send_message(sdata, client, "Pool full of clients");
 			client->reject = 3;
-			yyjson_string("Proxy full");
+			return yyjson_string("Proxy full");
 		}
 		LOGINFO("Set new subscription %s to new enonce1 %lx string %s", client->identity,
 			client->enonce1_64, client->enonce1);
@@ -6356,7 +6553,10 @@ static yyjson_mut_doc *parse_subscribe(stratum_instance_t *client, const int64_t
 			      n2len);
 	ck_runlock(&sdata->workbase_lock);
 
+	/* Authorises on other threads read it under instance_lock */
+	ck_wlock(&ckp_sdata->instance_lock);
 	client->subscribed = true;
+	ck_wunlock(&ckp_sdata->instance_lock);
 
 	return doc;
 }
@@ -6550,7 +6750,7 @@ static void read_userstats(sdata_t *sdata, int tvsec_diff)
 		yyjson_obj_get_int64(&authorised, val, "authorised");
 		user->auth_time = authorised;
 		if (user->best_diff > user->best_ever)
-			user->best_ever = user->best_diff;
+			user->best_ever = double_to_i64_sat(user->best_diff);
 		LOGINFO("Successfully read user %s stats %f %f %f %f %f %f %ld %ld", user->username,
 			user->dsps1, user->dsps5, user->dsps60, user->dsps1440,
 			user->dsps10080, user->best_diff, user->best_ever, user->auth_time);
@@ -6589,7 +6789,7 @@ static void read_userstats(sdata_t *sdata, int tvsec_diff)
 			yyjson_obj_get_double(&worker->best_diff, arr_val, "bestshare");
 			yyjson_obj_get_int64(&worker->best_ever, arr_val, "bestever");
 			if (worker->best_diff > worker->best_ever)
-				worker->best_ever = worker->best_diff;
+				worker->best_ever = double_to_i64_sat(worker->best_diff);
 			yyjson_obj_get_int64(&worker->shares, arr_val, "shares");
 			LOGINFO("Successfully read worker %s stats %f %f %f %f %f %ld", worker->workername,
 				worker->dsps1, worker->dsps5, worker->dsps60, worker->dsps1440, worker->best_diff, worker->best_ever);
@@ -6679,20 +6879,17 @@ static worker_instance_t *__create_worker(user_instance_t *user, const char *wor
 	worker->workername = strdup(workername);
 	worker->user_instance = user;
 	DL_APPEND(user->worker_instances, worker);
+	HASH_ADD_KEYPTR(hh, user->worker_hash, worker->workername, strlen(worker->workername),
+			worker);
 	worker->start_time = time(NULL);
 	return worker;
 }
 
 static worker_instance_t *__get_worker(user_instance_t *user, const char *workername)
 {
-	worker_instance_t *worker = NULL, *tmp;
+	worker_instance_t *worker;
 
-	DL_FOREACH(user->worker_instances, tmp) {
-		if (!safecmp(workername, tmp->workername)) {
-			worker = tmp;
-			break;
-		}
-	}
+	HASH_FIND_STR(user->worker_hash, workername, worker);
 	return worker;
 }
 
@@ -6753,21 +6950,6 @@ static bool user_check_address(sdata_t *sdata, user_instance_t *user, const char
 	return user_publish_address(sdata, user, username, script, segwit);
 }
 
-/* Cheap local filter for usernames that cannot be any bitcoin address on any
- * network, base58 or bech32, to spare bitcoind a validateaddress call. */
-static bool address_plausible(const char *username)
-{
-	size_t len = strlen(username), i;
-
-	if (len < 25 || len > 90)
-		return false;
-	for (i = 0; i < len; i++) {
-		if (!isalnum((unsigned char)username[i]))
-			return false;
-	}
-	return true;
-}
-
 static bool user_exists(sdata_t *sdata, const char *username)
 {
 	user_instance_t *user;
@@ -6808,8 +6990,7 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 	 * check it before it gets a permanent user record and a slot counted
 	 * against maxusers. */
 	if (ckpool.btcsolo && !user_exists(sdata, username)) {
-		if (!address_plausible(username) ||
-		    !generator_checkaddr(username, &script, &segwit)) {
+		if (!generator_checkaddr(username, &script, &segwit)) {
 			LOGINFO("Client %s %s rejected invalid address username %s",
 				client->identity, client->address, username);
 			*why = "Invalid bitcoin address";
@@ -6818,6 +6999,7 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 		checked = true;
 	}
 
+retry:
 	/* Limited: this is reached directly from mining.authorize. */
 	user = __get_create_user(sdata, username, &new_user, true);
 	if (unlikely(!user)) {
@@ -6829,6 +7011,11 @@ static user_instance_t *generate_user(stratum_instance_t *client,
 	/* Create one worker instance for combined data from workers of the
 	 * same name */
 	ck_wlock(&sdata->instance_lock);
+	/* Buried as its last other client went since being found */
+	if (unlikely(user->buried || worker->buried)) {
+		ck_wunlock(&sdata->instance_lock);
+		goto retry;
+	}
 	client->user_instance = user;
 	client->worker_instance = worker;
 	/* ATLASPOOL: record this connection's user-agent on the worker. Update
@@ -6954,7 +7141,9 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 		*err_doc = yyjson_string("params missing array entries");
 		goto out;
 	}
-	if (unlikely(!client->useragent)) {
+	/* A subscribe that failed after setting useragent leaves the client
+	 * unsubscribed, and its held authorise is handled all the same */
+	if (unlikely(!client->useragent || (!ckpool.node && !client->subscribed))) {
 		*err_doc = yyjson_string("Failed subscription");
 		goto out;
 	}
@@ -6968,10 +7157,25 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 	user = generate_user(client, buf, &user_error);
 	if (unlikely(!user)) {
 		*err_doc = yyjson_string(user_error);
-		client->dropped = true;
+		/* Not dropped now, which would forget it before the connector
+		 * closed it, or before it had this reply, but on its next
+		 * message, or unauthorised a minute after it connected */
+		client->reject = 3;
 		goto out;
 	}
 	client->user_id = user->id;
+	/* A client subscribing with a disconnected session's id, or from its
+	 * address, is put on that session's user's own proxy. Only that user
+	 * may mine on it. Once dropped, its own session brings it back to its
+	 * own user's. */
+	if (ckpool.userproxy && client->proxy && client->proxy->userid &&
+	    client->proxy->userid != user->id) {
+		LOGNOTICE("Client %s %s authorising as user %d on user %d's proxy, dropping",
+			  client->identity, client->address, user->id, client->proxy->userid);
+		*err_doc = yyjson_string("Proxy user mismatch");
+		client->reject = 3;
+		goto out;
+	}
 	ts_realtime(&now);
 	client->start_time = now.tv_sec;
 	/* NOTE workername is NULL prior to this so should not be used in code
@@ -6993,7 +7197,7 @@ static bool parse_authorise(stratum_instance_t *client, yyjson_mut_val *params_v
 				LOGINFO("Client %s %s worker %s rate limited due to failed auth attempts",
 					client->identity, client->address, buf);
 			}
-			client->dropped = true;
+			client->reject = 3;
 			goto out;
 		}
 	}
@@ -7125,6 +7329,14 @@ static void account_client_share(pool_stats_t *stats, stratum_instance_t *client
 /* Needs to be entered with client holding a ref count. Rejects are counted
  * towards hashrate only when stale is set, meaning a stale share that met its
  * diff and was not a duplicate. */
+/* The id the next workbase will have, from which a client's new diff applies.
+ * The stratifier numbers its own workbases, leaving workbase_id the next one's,
+ * but a proxy's are numbered upstream and it is the latest one's. */
+static int64_t next_workbase_id(const sdata_t *sdata)
+{
+	return ckpool.proxy ? sdata->workbase_id + 1 : sdata->workbase_id;
+}
+
 static void add_submit(stratum_instance_t *client, const double diff, const bool valid,
 		       const bool stale)
 {
@@ -7148,12 +7360,17 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 
 	tv_time(&now_t);
 
+	/* A proxy's current workbase can go while its shares are handled,
+	 * leaving none to cap the diff with, which then isn't changed */
+	network_diff = 0;
 	ck_rlock(&sdata->workbase_lock);
-	next_blockid = sdata->workbase_id;
-	if (ckpool.proxy)
-		network_diff = sdata->current_workbase->diff;
-	else
-		network_diff = sdata->current_workbase->network_diff;
+	next_blockid = next_workbase_id(sdata);
+	if (likely(sdata->current_workbase)) {
+		if (ckpool.proxy)
+			network_diff = sdata->current_workbase->diff;
+		else
+			network_diff = sdata->current_workbase->network_diff;
+	}
 	ck_runlock(&sdata->workbase_lock);
 
 	if (unlikely(!client->first_share.tv_sec)) {
@@ -7217,9 +7434,9 @@ static void add_submit(stratum_instance_t *client, const double diff, const bool
 	if (mindiff) {
 		if (drr < 0.5)
 			return;
-		optimal = lround(dsps * 2.4);
+		optimal = double_to_i64_sat(round(dsps * 2.4));
 	} else
-		optimal = lround(dsps * 3.33);
+		optimal = double_to_i64_sat(round(dsps * 3.33));
 
 	/* Clamp to mindiff ~ network_diff */
 
@@ -7433,7 +7650,8 @@ test_blocksolve(const stratum_instance_t *client, const workbase_t *wb, const uc
 	 * callers range check ntime as well but only after this is reached, and
 	 * only to report the share level error, so gate it here where every
 	 * submission path converges. */
-	if (unlikely(ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000)) {
+	/* Not before it nor more than 7000s after, measured so as not to wrap */
+	if (unlikely((uint32_t)(ntime32 - wb->ntime32) > 7000)) {
 		LOGWARNING("Not submitting block solve with out of range ntime %u vs workbase %u !",
 			   ntime32, wb->ntime32);
 		return;
@@ -7526,8 +7744,12 @@ static inline uchar *__user_coinb2(const stratum_instance_t *client, const workb
 
 	id = wb->id;
 	HASH_FIND_I64(client->user_instance->userwbs, &id, userwb);
-	if (unlikely(!userwb))
-		goto out_nouserwb;
+	/* The workbase's own coinb2 has no user to pay in solo mode, so it's
+	 * no stand in for one that hasn't been generated */
+	if (unlikely(!userwb)) {
+		*cb2len = 0;
+		return NULL;
+	}
 	*cb2len = userwb->coinb2len;
 	return userwb->coinb2bin;
 
@@ -7559,6 +7781,12 @@ static double submission_diff(sdata_t *sdata, const stratum_instance_t *client, 
 	 * content while the lock is held. */
 	ck_rlock(&sdata->instance_lock);
 	coinb2bin = __user_coinb2(client, wb, &cb2len);
+	/* Not work it could have been given */
+	if (unlikely(!coinb2bin)) {
+		ck_runlock(&sdata->instance_lock);
+		memset(hash, 0xff, 32);
+		return 0;
+	}
 	coinbase = alloca(wb->coinb1len + wb->enonce1constlen + wb->enonce1varlen +
 			  wb->enonce2varlen + cb2len);
 	memcpy(coinbase, wb->coinb1bin, wb->coinb1len);
@@ -7630,27 +7858,27 @@ static double submission_diff(sdata_t *sdata, const stratum_instance_t *client, 
 #include "sv2_jd.h"
 #include "connector.h"
 
-bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id)
+/* Copy what every SV2 channel's work has in common from the current workbase,
+ * with the pool's own coinb2, keeping a reference to the workbase in *wbref
+ * for stratifier_sv2_user_work() until stratifier_sv2_put_base(). Taking this
+ * once for a whole broadcast saves locking the workbase for every channel. */
+bool stratifier_sv2_get_base(struct sv2_work_snap *out, void **wbref)
 {
 	sdata_t *sdata = ckpool.sdata;
-	workbase_t *wb = NULL;
-	stratum_instance_t *client = NULL;
-	bool ok = false;
-	int i, cb2len;
-	uchar *coinb2bin;
+	workbase_t *wb;
+	int i;
 
+	*wbref = NULL;
 	if (!out || !sdata)
 		return false;
 	memset(out, 0, sizeof(*out));
 
-	if (instance_id)
-		client = ref_instance_by_id(sdata, instance_id);
-
 	ck_wlock(&sdata->workbase_lock);
 	wb = sdata->current_workbase;
-	if (!wb || wb->coinb1len > (int)sizeof(out->coinb1)) {
+	if (!wb || wb->coinb1len > (int)sizeof(out->coinb1) ||
+	    wb->coinb2len > (int)sizeof(out->coinb2)) {
 		ck_wunlock(&sdata->workbase_lock);
-		goto out_client;
+		return false;
 	}
 	wb->readcount++;
 	out->wb_id = wb->id;
@@ -7674,6 +7902,8 @@ bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id
 	flip_32(out->prevhash, wb->headerbin + 4);
 	memcpy(out->coinb1, wb->coinb1bin, wb->coinb1len);
 	out->coinb1len = wb->coinb1len;
+	memcpy(out->coinb2, wb->coinb2bin, wb->coinb2len);
+	out->coinb2len = wb->coinb2len;
 	out->enonce1varlen = wb->enonce1varlen;
 	out->enonce2varlen = wb->enonce2varlen;
 	out->merkles = wb->merkles;
@@ -7682,33 +7912,130 @@ bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id
 	for (i = 0; i < out->merkles; i++)
 		memcpy(out->merklebin[i], wb->merklebin[i], 32);
 	ck_wunlock(&sdata->workbase_lock);
+	*wbref = wb;
+	return true;
+}
 
-	if (client) {
-		ck_wlock(&sdata->instance_lock);
-		/* Ensure solo per-user coinb2 exists for this workbase */
-		if (ckpool.btcsolo && client->user_instance &&
-		    client->user_instance->btcaddress)
-			__generate_userwb(sdata, wb, client->user_instance);
-		coinb2bin = __user_coinb2(client, wb, &cb2len);
-		if (cb2len <= (int)sizeof(out->coinb2)) {
-			memcpy(out->coinb2, coinb2bin, cb2len);
-			out->coinb2len = cb2len;
-			ok = true;
-		}
-		ck_wunlock(&sdata->instance_lock);
-	} else {
-		ck_rlock(&sdata->workbase_lock);
-		if (wb->coinb2len <= (int)sizeof(out->coinb2)) {
-			memcpy(out->coinb2, wb->coinb2bin, wb->coinb2len);
-			out->coinb2len = wb->coinb2len;
-			ok = true;
-		}
-		ck_runlock(&sdata->workbase_lock);
+void stratifier_sv2_put_base(void *wbref)
+{
+	if (wbref)
+		put_workbase(ckpool.sdata, wbref);
+}
+
+/* Caller holds instance_lock. Copy client's coinb2 for wb and its enonce1,
+ * returning false if its solo user's coinb2 hasn't been generated yet. */
+static bool __sv2_user_coinb2(const stratum_instance_t *client, const workbase_t *wb,
+			      struct sv2_work_snap *snap, uchar *enonce1, const bool generated)
+{
+	struct userwb *userwb;
+	uchar *coinb2bin;
+	int64_t id = wb->id;
+	int cb2len;
+
+	if (!generated && ckpool.btcsolo && client->user_instance &&
+	    client->user_instance->btcaddress) {
+		HASH_FIND_I64(client->user_instance->userwbs, &id, userwb);
+		if (!userwb)
+			return false;
 	}
-	put_workbase(sdata, wb);
-out_client:
-	if (client)
-		dec_instance_ref(sdata, client);
+	coinb2bin = __user_coinb2(client, wb, &cb2len);
+	if (coinb2bin && cb2len <= (int)sizeof(snap->coinb2)) {
+		memcpy(snap->coinb2, coinb2bin, cb2len);
+		snap->coinb2len = cb2len;
+	} else
+		snap->coinb2len = -1;
+	memcpy(enonce1, client->enonce1bin, sizeof(client->enonce1bin));
+	return true;
+}
+
+/*
+ * Fill in snap, a copy of the base from stratifier_sv2_get_base(), for one
+ * SV2 session: its solo user's coinb2, and if merkle_root is given, the merkle
+ * root of its coinbase with its enonce1 and a zero enonce2. Usually only takes
+ * instance_lock for reading, needing to write only to generate a solo user's
+ * coinb2 for this workbase the first time.
+ */
+bool stratifier_sv2_user_work(void *wbref, int64_t instance_id, struct sv2_work_snap *snap,
+			      uint8_t merkle_root[32])
+{
+	sdata_t *sdata = ckpool.sdata;
+	stratum_instance_t *client;
+	workbase_t *wb = wbref;
+	uchar enonce1[sizeof(client->enonce1bin)];
+	bool found = false, done = false;
+
+	if (!sdata || !wb)
+		return false;
+	ck_rlock(&sdata->instance_lock);
+	client = __instance_by_id(sdata, instance_id);
+	if (client && !client->dropped) {
+		found = true;
+		done = __sv2_user_coinb2(client, wb, snap, enonce1, false);
+	}
+	ck_runlock(&sdata->instance_lock);
+	if (found && !done) {
+		ck_wlock(&sdata->instance_lock);
+		client = __instance_by_id(sdata, instance_id);
+		if (client && !client->dropped) {
+			if (client->user_instance)
+				__generate_userwb(sdata, wb, client->user_instance);
+			__sv2_user_coinb2(client, wb, snap, enonce1, true);
+		} else
+			found = false;
+		ck_wunlock(&sdata->instance_lock);
+	}
+	if (snap->coinb2len < 0)
+		return false;
+	/* A session that has gone gets nothing, as the pool's own coinb2 would
+	 * leave out its solo payout */
+	if (!found && instance_id)
+		return false;
+	/* Without a session, the pool's own coinb2 serves, but there's no
+	 * enonce1 for a merkle root */
+	if (!merkle_root)
+		return true;
+	if (!found)
+		return false;
+	{
+		unsigned char root[32], merkle_sha[64], *coinbase;
+		int cblen, i, en1len = snap->enonce1varlen;
+
+		if (en1len < 1)
+			en1len = 4;
+		coinbase = alloca(snap->coinb1len + en1len + snap->enonce2varlen + snap->coinb2len);
+		memcpy(coinbase, snap->coinb1, snap->coinb1len);
+		cblen = snap->coinb1len;
+		memcpy(coinbase + cblen, enonce1, en1len);
+		cblen += en1len;
+		memset(coinbase + cblen, 0, snap->enonce2varlen);
+		cblen += snap->enonce2varlen;
+		memcpy(coinbase + cblen, snap->coinb2, snap->coinb2len);
+		cblen += snap->coinb2len;
+
+		gen_hash(coinbase, root, cblen);
+		memcpy(merkle_sha, root, 32);
+		for (i = 0; i < snap->merkles; i++) {
+			memcpy(merkle_sha + 32, snap->merklebin[i], 32);
+			gen_hash(merkle_sha, root, 64);
+			memcpy(merkle_sha, root, 32);
+		}
+		/* Raw SHA256d output is already header byte order, which is what
+		 * SV2 NewMiningJob.merkle_root expects. Unlike the v1 share path we
+		 * are not inserting into the word-swapped headerbin, so no flip_32. */
+		memcpy(merkle_root, merkle_sha, 32);
+	}
+	return true;
+}
+
+bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id)
+{
+	void *wbref;
+	bool ok;
+
+	if (!stratifier_sv2_get_base(out, &wbref))
+		return false;
+	ok = !instance_id || stratifier_sv2_user_work(wbref, instance_id, out, NULL);
+	stratifier_sv2_put_base(wbref);
 	return ok;
 }
 
@@ -7731,6 +8058,36 @@ bool stratifier_sv2_alloc_enonce1(uint8_t *out, int len)
 	ck_wunlock(&sdata->instance_lock);
 	memcpy(out, &enonce1_le, len);
 	return true;
+}
+
+bool stratifier_user_address(const char *username, bool *script, bool *segwit)
+{
+	sdata_t *sdata = ckpool.sdata;
+	user_instance_t *user;
+	bool ret = false;
+
+	ck_rlock(&sdata->instance_lock);
+	HASH_FIND_STR(sdata->user_instances, username, user);
+	if (user && user->btcaddress) {
+		*script = user->script;
+		*segwit = user->segwit;
+		ret = true;
+	}
+	ck_runlock(&sdata->instance_lock);
+
+	return ret;
+}
+
+bool stratifier_sv2_identity_resolved(const char *user_identity)
+{
+	bool script, segwit;
+	char username[128];
+
+	/* Same account as generate_user() takes from a workername */
+	snprintf(username, sizeof(username), "%.*s",
+		 (int)strcspn(user_identity, "._"), user_identity);
+	return stratifier_user_address(username, &script, &segwit) ||
+	       generator_addr_resolved(username);
 }
 
 bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
@@ -7928,42 +8285,15 @@ bool stratifier_sv2_merkle_root(int64_t instance_id, uint8_t merkle_root_le[32],
 				uint8_t prevhash_out[32])
 {
 	struct sv2_work_snap snap;
-	unsigned char merkle_root[32], merkle_sha[64], *coinbase;
-	stratum_instance_t *client;
-	sdata_t *sdata = ckpool.sdata;
-	int cblen, i, en1len;
+	void *wbref;
+	bool ok;
 
-	if (!stratifier_sv2_snapshot_work(&snap, instance_id))
+	if (!stratifier_sv2_get_base(&snap, &wbref))
 		return false;
-	client = ref_instance_by_id(sdata, instance_id);
-	if (!client)
+	ok = stratifier_sv2_user_work(wbref, instance_id, &snap, merkle_root_le);
+	stratifier_sv2_put_base(wbref);
+	if (!ok)
 		return false;
-	en1len = snap.enonce1varlen;
-	if (en1len < 1)
-		en1len = 4;
-
-	coinbase = alloca(snap.coinb1len + en1len + snap.enonce2varlen + snap.coinb2len);
-	memcpy(coinbase, snap.coinb1, snap.coinb1len);
-	cblen = snap.coinb1len;
-	memcpy(coinbase + cblen, client->enonce1bin, en1len);
-	cblen += en1len;
-	memset(coinbase + cblen, 0, snap.enonce2varlen);
-	cblen += snap.enonce2varlen;
-	memcpy(coinbase + cblen, snap.coinb2, snap.coinb2len);
-	cblen += snap.coinb2len;
-
-	gen_hash(coinbase, merkle_root, cblen);
-	memcpy(merkle_sha, merkle_root, 32);
-	for (i = 0; i < snap.merkles; i++) {
-		memcpy(merkle_sha + 32, snap.merklebin[i], 32);
-		gen_hash(merkle_sha, merkle_root, 64);
-		memcpy(merkle_sha, merkle_root, 32);
-	}
-	/* Raw SHA256d output is already header byte order, which is what SV2
-	 * NewMiningJob.merkle_root expects. Unlike the v1 share path we are not
-	 * inserting into the word-swapped headerbin, so no flip_32. */
-	memcpy(merkle_root_le, merkle_sha, 32);
-
 	if (wb_id_out)
 		*wb_id_out = snap.wb_id;
 	if (version_out)
@@ -7974,8 +8304,6 @@ bool stratifier_sv2_merkle_root(int64_t instance_id, uint8_t merkle_root_le[32],
 		*nbits_out = snap.nbits;
 	if (prevhash_out)
 		memcpy(prevhash_out, snap.prevhash, 32);
-
-	dec_instance_ref(sdata, client);
 	return true;
 }
 
@@ -8069,7 +8397,9 @@ bool stratifier_sv2_submit_share(int64_t instance_id, int64_t workbase_id,
 		dec_instance_ref(sdata, client);
 		return false;
 	}
-	if (ntime < wb->ntime32 || ntime > wb->ntime32 + 7000) {
+	/* Compared as a difference, so a work time near the end of the range
+	 * can't wrap and let any time through */
+	if ((uint32_t)(ntime - wb->ntime32) > 7000) {
 		snprintf(errbuf, errbufsz, "invalid-ntime");
 		put_workbase(sdata, wb);
 		dec_instance_ref(sdata, client);
@@ -8378,12 +8708,14 @@ static void check_best_diff(sdata_t *sdata, user_instance_t *user,worker_instanc
 	char buf[512];
 	bool best_ever = false, best_worker = false, best_user = false;
 
+	/* A share this lucky is a block, so it must not be fatal: converting a
+	 * diff of 2^63 or more to int64_t raises FE_INVALID */
 	if (sdiff > user->best_ever) {
-		user->best_ever = sdiff;
+		user->best_ever = double_to_i64_sat(sdiff);
 		best_ever = true;
 	}
 	if (sdiff > worker->best_ever) {
-		worker->best_ever = sdiff;
+		worker->best_ever = double_to_i64_sat(sdiff);
 		best_ever = true;
 	}
 	if (sdiff > worker->best_diff) {
@@ -8396,12 +8728,19 @@ static void check_best_diff(sdata_t *sdata, user_instance_t *user,worker_instanc
 	}
 	/* Check against pool's best diff unlocked first, then recheck once
 	 * the mutex is locked. Remote shares can arrive before we have a
-	 * current workbase so check it exists before dereferencing it. */
-	if (sdiff > sdata->stats.best_diff && likely(sdata->current_workbase)) {
+	 * current workbase, and it can change at any time, so read it under
+	 * its lock. */
+	if (sdiff > sdata->stats.best_diff) {
+		double network_diff = 0;
+
+		ck_rlock(&sdata->workbase_lock);
+		if (likely(sdata->current_workbase))
+			network_diff = sdata->current_workbase->network_diff;
+		ck_runlock(&sdata->workbase_lock);
 		/* Don't set pool best diff if it's a block since we will have
 		 * reset it to zero. */
 		mutex_lock(&sdata->stats_lock);
-		if (unlikely(sdiff > sdata->stats.best_diff && sdiff < sdata->current_workbase->network_diff))
+		if (unlikely(sdiff > sdata->stats.best_diff && sdiff < network_diff))
 			sdata->stats.best_diff = sdiff;
 		mutex_unlock(&sdata->stats_lock);
 	}
@@ -8417,9 +8756,9 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 			 enum share_err *err_code)
 {
 	bool share = false, result = false, invalid = true, submit = false, stale = false;
-	bool stale_credit = false;
+	bool stale_credit = false, wb_proxy = false;
 	const char *workername, *job_id, *ntime, *version_mask;
-	double diff = client->diff, wdiff = 0, sdiff = -1;
+	double diff = client->diff, wdiff = 0, sdiff = -1, network_diff = DBL_MAX;
 	char hexhash[68] = {}, sharehash[32], cdfield[64];
 	user_instance_t *user = client->user_instance;
 	char *fname = NULL, *nonce, *nonce2;
@@ -8464,7 +8803,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 		goto out;
 	}
 	ntime = yyjson_mut_get_str(yyjson_mut_arr_get(params_val, 3));
-	if (unlikely(!ntime || !strlen(ntime) || !validhex(ntime))) {
+	if (unlikely(!ntime || strlen(ntime) != 8 || !validhex(ntime))) {
 		err = SE_NO_NTIME;
 		goto out;
 	}
@@ -8501,12 +8840,22 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 
 	wb = get_workbase(sdata, id);
 	if (unlikely(!wb)) {
-		id = sdata->current_workbase->id;
+		workbase_t *cur;
+
 		err = SE_INVALID_JOBID;
 		strncpy(idstring, job_id, 19);
-		ASPRINTF(&fname, "%s.sharelog", sdata->current_workbase->logdir);
+		/* The current workbase can be replaced, or in proxy mode be
+		 * none, at any time */
+		ck_rlock(&sdata->workbase_lock);
+		cur = sdata->current_workbase;
+		if (likely(cur)) {
+			id = cur->id;
+			ASPRINTF(&fname, "%s.sharelog", cur->logdir);
+		}
+		ck_runlock(&sdata->workbase_lock);
 		goto out_nowb;
 	}
+	wb_proxy = wb->proxy;
 	wdiff = wb->diff;
 	strncpy(idstring, wb->idstring, 20);
 	ASPRINTF(&fname, "%s.sharelog", wb->logdir);
@@ -8574,7 +8923,7 @@ static bool parse_submit(stratum_instance_t *client, yyjson_mut_val *params_val,
 	}
 no_stale:
 	/* Ntime cannot be less, but allow forward ntime rolling up to max */
-	if (ntime32 < wb->ntime32 || ntime32 > wb->ntime32 + 7000) {
+	if ((uint32_t)(ntime32 - wb->ntime32) > 7000) {
 		err = SE_NTIME_INVALID;
 		goto out_put;
 	}
@@ -8582,7 +8931,11 @@ no_stale:
 out_submit:
 	if (sdiff >= wdiff)
 		submit = true;
-	if (unlikely(sdiff >= sdata->current_workbase->network_diff)) {
+	ck_rlock(&sdata->workbase_lock);
+	if (likely(sdata->current_workbase))
+		network_diff = sdata->current_workbase->network_diff;
+	ck_runlock(&sdata->workbase_lock);
+	if (unlikely(sdiff >= network_diff)) {
 		/* Make sure we always submit any possible block solve */
 		LOGWARNING("Submitting possible block solve share diff %lf !", sdiff);
 		submit = true;
@@ -8623,7 +8976,8 @@ out_nowb:
 
 	/* Submit share to upstream pool in proxy mode. We submit valid and
 	 * stale shares and filter out the rest. */
-	if (wb && wb->proxy && submit) {
+	/* wb may have gone since put_workbase() */
+	if (wb_proxy && submit) {
 		LOGINFO("Submitting share upstream: %s", hexhash);
 		submit_share(client, id, nonce2, ntime, nonce, version_mask32);
 	}
@@ -8655,7 +9009,7 @@ out_nowb:
 		"address", client->address,
 		"agent", client->useragent);
 
-	if (ckpool.logshares) {
+	if (ckpool.logshares && fname) {
 		fp = fopen(fname, "ae");
 		if (likely(fp)) {
 			if (unlikely(!yyjson_mut_write_fp(fp, doc, YYJSON_WRITE_NEWLINE_AT_END, NULL, NULL)))
@@ -8796,7 +9150,9 @@ static yyjson_mut_doc *__user_notify(const workbase_t *wb, const user_instance_t
 static void stratum_broadcast_updates(sdata_t *sdata, bool clean)
 {
 	stratum_instance_t *client, *tmp;
+	ckmsg_t *bulk_send = NULL;
 	yyjson_mut_doc *doc;
+	int messages = 0;
 	workbase_t *wb;
 
 	/* Hold a readcount on the workbase rather than its lock, so each
@@ -8811,9 +9167,17 @@ static void stratum_broadcast_updates(sdata_t *sdata, bool clean)
 	if (unlikely(!wb))
 		return;
 
-	ck_wlock(&sdata->instance_lock);
+	/* Build every client's message without ever releasing the lock, as
+	 * the next client in the table could be dropped and recycled while it
+	 * was released, ending the broadcast early with clients left on stale
+	 * work. Then queue them all at once, as stratum_broadcast does. */
+	ck_rlock(&sdata->instance_lock);
 	HASH_ITER(hh, sdata->stratum_instances, client, tmp) {
-		if (!client->user_instance)
+		ckmsg_t *client_msg;
+		int64_t remote_id;
+		smsg_t *msg;
+
+		if (!client->user_instance || client->dropped)
 			continue;
 		/* Virtual SV2 sessions have no connector client; SV1 notify
 		 * would fail send and drop them. Work is pushed by
@@ -8823,15 +9187,32 @@ static void stratum_broadcast_updates(sdata_t *sdata, bool clean)
 		doc = __user_notify(wb, client->user_instance, clean);
 		if (unlikely(!doc))
 			continue;
-		__inc_instance_ref(client);
-		ck_wunlock(&sdata->instance_lock);
+		/* As stratum_add_yysend does for subclients */
+		if ((remote_id = subclient(client->id))) {
+			stratum_instance_t *remote = __instance_by_id(sdata, remote_id);
+			yyjson_mut_val *root = yyjson_mut_doc_get_root(doc);
 
-		stratum_add_yysend(sdata, doc, client->id, SM_UPDATE);
-
-		ck_wlock(&sdata->instance_lock);
-		__dec_instance_ref(client);
+			if (unlikely(!remote || remote->dropped)) {
+				yyjson_mut_doc_free(doc);
+				continue;
+			}
+			if (remote->trusted)
+				yyjson_mut_obj_add_str(doc, root, "method", stratum_msgs[SM_UPDATE]);
+			else
+				yyjson_mut_obj_add_str(doc, root, "node.method", stratum_msgs[SM_UPDATE]);
+		}
+		client_msg = ckalloc(sizeof(ckmsg_t));
+		msg = ckzalloc(sizeof(smsg_t));
+		msg->doc = doc;
+		msg->client_id = client->id;
+		client_msg->data = msg;
+		DL_APPEND(bulk_send, client_msg);
+		messages++;
 	}
-	ck_wunlock(&sdata->instance_lock);
+	ck_runlock(&sdata->instance_lock);
+
+	if (likely(bulk_send))
+		ssend_bulk_append(sdata, bulk_send, messages);
 
 	ck_wlock(&sdata->workbase_lock);
 	wb->readcount--;
@@ -8905,6 +9286,9 @@ static void suggest_diff(stratum_instance_t *client, const char *method,
 	} else if (sscanf(method, "mining.suggest_difficulty(%"PRId64, &sdiff) != 1) {
 		LOGINFO("Failed to parse suggest_difficulty for client %s", client->identity);
 		return;
+	} else if (sdiff > 1000000000000000000LL) {
+		/* The same bound as above */
+		sdiff = 1000000000000000000LL;
 	}
 	/* Clamp suggest diff to global pool mindiff, or to highdiff on a
 	 * highdiff port, since suggest_diff replaces the highdiff floor set
@@ -8920,7 +9304,7 @@ static void suggest_diff(stratum_instance_t *client, const char *method,
 	client->suggest_diff = sdiff;
 	if (client->diff == sdiff)
 		return;
-	client->diff_change_job_id = client->sdata->workbase_id;
+	client->diff_change_job_id = next_workbase_id(client->sdata);
 	client->old_diff = client->diff;
 	client->diff = sdiff;
 	stratum_send_diff(ckpool.sdata, client);
@@ -9034,7 +9418,16 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	}
 
 	if (cmdmatch(method, "mining.term")) {
-		LOGDEBUG("Mining terminate requested from %s %s", client->identity, client->address);
+		/* Only a passthrough sends this, for one of its subclients. A
+		 * direct client could otherwise end its session and start
+		 * another on the same connection as fast as it liked. */
+		if (!subclient(client_id)) {
+			LOGNOTICE("Dropping client %s %s sending mining.term",
+				  client->identity, client->address);
+			connector_drop_client(client_id);
+		} else
+			LOGDEBUG("Mining terminate requested from %s %s", client->identity,
+				 client->address);
 		drop_client(sdata, client_id);
 		return;
 	}
@@ -9042,30 +9435,47 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	if (cmdmatch(method, "mining.subscribe")) {
 		yyjson_mut_doc *doc, *result_doc;
 		yyjson_mut_val *root;
+		json_params_t *jp;
+		bool busy;
 
-		if (unlikely(client->subscribed)) {
+		/* Messages are handled on several threads, so two subscribes
+		 * sent together could otherwise both be handled at once */
+		ck_wlock(&sdata->instance_lock);
+		busy = client->subscribed || client->subscribing;
+		if (!busy)
+			client->subscribing = true;
+		ck_wunlock(&sdata->instance_lock);
+		if (unlikely(busy)) {
 			LOGNOTICE("Client %s %s trying to subscribe twice",
 				  client->identity, client->address);
 			return;
 		}
 		result_doc = parse_subscribe(client, client_id, params_val);
 		/* Shouldn't happen, sanity check */
-		if (unlikely(!result_doc)) {
+		if (unlikely(!result_doc))
 			LOGWARNING("parse_subscribe returned NULL result_doc");
-			return;
+		else {
+			doc = yyjson_mut_doc_new(&ckyyalc);
+			root = yyjson_mut_pack_val(doc, "{sososn}",
+				"result", yyjson_mut_doc_get_root(result_doc),
+				"id", id_val,
+				"error");
+			yyjson_mut_doc_free(result_doc);
+			yyjson_mut_doc_set_root(doc, root);
+
+			stratum_add_yysend(sdata, doc, client_id, SM_SUBSCRIBERESULT);
+			if (likely(client->subscribed))
+				init_client(client, client_id);
 		}
-
-		doc = yyjson_mut_doc_new(&ckyyalc);
-		root = yyjson_mut_pack_val(doc, "{sososn}",
-			"result", yyjson_mut_doc_get_root(result_doc),
-			"id", id_val,
-			"error");
-		yyjson_mut_doc_free(result_doc);
-		yyjson_mut_doc_set_root(doc, root);
-
-		stratum_add_yysend(sdata, doc, client_id, SM_SUBSCRIBERESULT);
-		if (likely(client->subscribed))
-			init_client(client, client_id);
+		/* Now handle any authorise that was waiting for this, which
+		 * fails if subscribing did */
+		ck_wlock(&sdata->instance_lock);
+		client->subscribing = false;
+		jp = client->pending_auth;
+		client->pending_auth = NULL;
+		ck_wunlock(&sdata->instance_lock);
+		if (jp)
+			ckmsgq_add(sdata->sauthq, jp);
 		return;
 	}
 
@@ -9109,7 +9519,10 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	if (unlikely(cmdmatch(method, "mining.passthrough"))) {
 		char buf[256];
 
-		if (!ckpool.passthroughserver[client->server] || ckpool.proxy || ckpool.node) {
+		/* A subclient inherits its passthrough's server, so it would
+		 * otherwise pass this as one itself */
+		if (subclient(client_id) || !ckpool.passthroughserver[client->server] ||
+		    ckpool.proxy || ckpool.node) {
 			LOGNOTICE("Dropping client %s %s trying to connect as passthrough on non passthrough server %d",
 				  client->identity, client->address, client->server);
 			connector_drop_client(client_id);
@@ -9130,6 +9543,7 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 	/* We shouldn't really allow unsubscribed users to authorise first but
 	 * some broken stratum implementations do that and we can handle it. */
 	if (cmdmatch(method, "mining.auth")) {
+		bool held = false, dup = false;
 		json_params_t *jp;
 
 		if (unlikely(client->authorised)) {
@@ -9138,7 +9552,26 @@ static void parse_method(sdata_t *sdata, stratum_instance_t *client,
 			return;
 		}
 		jp = create_yyjson_params(client_id, method_val, params_val, id_val);
-		ckmsgq_add(sdata->sauthq, jp);
+		/* Messages are handled on several threads, so an authorise sent
+		 * straight after subscribing can be handled before subscribing
+		 * has finished, or even started, and fail for want of it. Hold
+		 * it until its client has had its first work. Only one is held,
+		 * and another meanwhile is discarded rather than handled first. */
+		ck_wlock(&sdata->instance_lock);
+		if (!client->subscribed || client->subscribing) {
+			if (!client->pending_auth)
+				client->pending_auth = jp;
+			else
+				dup = true;
+			held = true;
+		}
+		ck_wunlock(&sdata->instance_lock);
+		if (unlikely(dup)) {
+			LOGINFO("Client %s %s sent another authorise before subscribing",
+				client->identity, client->address);
+			discard_json_params(jp);
+		} else if (!held)
+			ckmsgq_add(sdata->sauthq, jp);
 		return;
 	}
 
@@ -10287,7 +10720,9 @@ static void sshare_process(struct shareq_item *si)
 }
 
 /* As ref_instance_by_id but only returns clients not authorising or authorised,
- * and sets the authorising flag */
+ * and sets the authorising flag. An authorise that failed once it had a user
+ * leaves its client tagged for lazy invalidation and on that user's list, so
+ * another authorise queued behind it must not add it to a user again. */
 static stratum_instance_t *preauth_ref_instance_by_id(sdata_t *sdata, const int64_t id)
 {
 	stratum_instance_t *client;
@@ -10295,7 +10730,8 @@ static stratum_instance_t *preauth_ref_instance_by_id(sdata_t *sdata, const int6
 	ck_wlock(&sdata->instance_lock);
 	client = __instance_by_id(sdata, id);
 	if (client) {
-		if (client->dropped || client->authorising || client->authorised)
+		if (client->dropped || client->authorising || client->authorised ||
+		    client->reject >= 3 || client->user_instance)
 			client = NULL;
 		else {
 			__inc_instance_ref(client);
@@ -10346,6 +10782,10 @@ static void sauth_process(json_params_t *jp)
 	}
 
 	ret = parse_authorise(client, jp->yyparams, &err_doc);
+	/* Failing before client_auth() leaves it set, so it could never
+	 * authorise again */
+	if (!ret)
+		client->authorising = false;
 	if (ret) {
 		/* So far okay in remote mode, remainder to be done by upstream
 		 * pool */
@@ -10613,8 +11053,9 @@ static void *statsupdate(void __maybe_unused *arg)
 		char suffix360[16], suffix1440[16], suffix10080[16];
 		int remote_users = 0, remote_workers = 0, idle_workers = 0;
 		log_entry_t *log_entries = NULL;
-		char_entry_t *char_list = NULL;
-		stratum_instance_t *client;
+		char_entry_t *char_list = NULL, *entries = NULL;
+		stratum_instance_t *client, *next;
+		bool reap = false;
 		user_instance_t *user;
 		char *fname, *s, *sp;
 		yyjson_mut_doc *doc;
@@ -10643,11 +11084,18 @@ static void *statsupdate(void __maybe_unused *arg)
 				 * (no dropidle / test_client), but instance dsps are
 				 * still exposed via getclient(s) — idle-decay like SV1.
 				 */
-				if (client->authorised) {
+				if (client->authorised && !client->dropped) {
 					per_tdiff = tvdiff(&now, &client->last_share);
 					if (per_tdiff > 60) {
 						decay_client(client, 0, &now);
 						idle_workers++;
+#ifdef HAVE_SV2
+						/* Close just this channel, as others on
+						 * its connection may still be working */
+						if (ckpool.dropidle && per_tdiff > ckpool.dropidle)
+							sv2_strat_close_idle(client->id);
+						else
+#endif
 						if (per_tdiff > 600)
 							client->idle = true;
 					}
@@ -10682,17 +11130,34 @@ static void *statsupdate(void __maybe_unused *arg)
 			}
 
 			ck_wlock(&sdata->instance_lock);
-			/* Drop the reference of the last entry we examined,
-			 * then grab the next client. */
-			__dec_instance_ref(client);
-			client = client->hh.next;
-			/* Grab a reference to this client allowing us to examine
-			 * it without holding the lock */
-			if (likely(client))
-				__inc_instance_ref(client);
+			/* Grab a reference to the next client allowing us to
+			 * examine it without holding the lock, then drop the
+			 * reference of the last entry we examined. */
+			next = client->hh.next;
+			if (likely(next))
+				__inc_instance_ref(next);
+			/* Finish dropping it if it was dropped while we held
+			 * it, as dec_instance_ref() would, or it never goes */
+			if (!__dec_instance_ref(client) && unlikely(client->dropped)) {
+				char *msg = NULL;
+
+				__drop_client(sdata, client, true, &msg);
+				if (msg)
+					add_msg_entry(&entries, &msg);
+				reap = true;
+			}
+			client = next;
 			ck_wunlock(&sdata->instance_lock);
+			if (entries)
+				notice_msg_entries(&entries);
+			if (unlikely(reap)) {
+				reap_proxies(sdata);
+				reap = false;
+			}
 		}
 
+		/* Before walking users, so none it walks is freed meanwhile */
+		free_buried_records(sdata);
 		user = NULL;
 
 		while ((user = next_user(sdata, user)) != NULL) {
@@ -10938,9 +11403,11 @@ out_status:
 		if (ckpool.proxy && sdata->proxy) {
 			proxy_t *proxy, *proxytmp, *subproxy, *subtmp;
 
+			/* The current proxy can be changed, or be none, at any
+			 * time */
 			mutex_lock(&sdata->proxy_lock);
 			doc = yyjson_mut_pack("{si,si,si}",
-				   "current", sdata->proxy->id,
+				   "current", sdata->proxy ? sdata->proxy->id : -1,
 				   "active", HASH_COUNT(sdata->proxies),
 				   "total", sdata->proxy_count);
 			mutex_unlock(&sdata->proxy_lock);

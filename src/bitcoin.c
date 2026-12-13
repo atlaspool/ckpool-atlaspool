@@ -40,6 +40,7 @@ bool validate_address(connsock_t *cs, const char *address, bool *script, bool *s
 	char *rpc_req;
 	bool ret = false;
 
+	*script = *segwit = false;
 	if (unlikely(!address)) {
 		LOGWARNING("Null address passed to validate_address");
 		return ret;
@@ -93,7 +94,7 @@ bool validate_address(connsock_t *cs, const char *address, bool *script, bool *s
 			*script = true;
 		/* Now look to see this isn't a bech32: We can't support
 		 * bech32 without knowing if it's a pubkey or a script */
-		else if (address[0] != '1' && address[0] != 'm')
+		else if (address[0] != '1' && address[0] != 'm' && address[0] != 'n')
 			ret = false;
 		goto out;
 	}
@@ -110,19 +111,33 @@ out:
 	return ret;
 }
 
+/* An RPC request for method with one string parameter, escaped as one whole
+ * JSON string, as parameters can come from elsewhere */
+static char *rpc_req_string(const char *method, const char *param)
+{
+	yyjson_mut_doc *reqdoc;
+	char *rpc_req;
+
+	reqdoc = yyjson_mut_pack("{ss,s[s]}", "method", method, "params", param);
+	if (unlikely(!reqdoc))
+		return NULL;
+	rpc_req = yyjson_mut_write(reqdoc, YYJSON_WRITE_NEWLINE_AT_END, NULL);
+	yyjson_mut_doc_free(reqdoc);
+	return rpc_req;
+}
+
 yyjson_doc *validate_txn(connsock_t *cs, const char *txn)
 {
 	yyjson_doc *doc = NULL;
 	char *rpc_req;
-	int len;
 
 	if (unlikely(!txn || !strlen(txn))) {
 		LOGWARNING("Null transaction passed to validate_txn");
 		goto out;
 	}
-	len = strlen(txn) + 64;
-	rpc_req = ckalloc(len);
-	sprintf(rpc_req, "{\"method\": \"decoderawtransaction\", \"params\": [\"%s\"]}", txn);
+	rpc_req = rpc_req_string("decoderawtransaction", txn);
+	if (unlikely(!rpc_req))
+		goto out;
 	doc = yyjson_rpc_call(cs, rpc_req);
 	dealloc(rpc_req);
 	if (!doc)
@@ -186,11 +201,13 @@ bool gen_gbtbase(connsock_t *cs, gbtbase_t *gbt)
 
 	previousblockhash = yyjson_get_str(yyjson_obj_get(res_val, "previousblockhash"));
 	target = yyjson_get_str(yyjson_obj_get(res_val, "target"));
-	version = yyjson_get_num(yyjson_obj_get(res_val, "version"));
-	curtime = yyjson_get_num(yyjson_obj_get(res_val, "curtime"));
+	/* Read as integers, as a real out of range of these would be a
+	 * fatal FE_INVALID converting it */
+	version = yyjson_get_int(yyjson_obj_get(res_val, "version"));
+	curtime = yyjson_get_int(yyjson_obj_get(res_val, "curtime"));
 	bits = yyjson_get_str(yyjson_obj_get(res_val, "bits"));
-	height = yyjson_get_num(yyjson_obj_get(res_val, "height"));
-	coinbasevalue = yyjson_get_num(yyjson_obj_get(res_val, "coinbasevalue"));
+	height = yyjson_get_int(yyjson_obj_get(res_val, "height"));
+	coinbasevalue = yyjson_get_uint(yyjson_obj_get(res_val, "coinbasevalue"));
 	coinbase_aux = yyjson_obj_get(res_val, "coinbaseaux");
 	flags = yyjson_get_str(yyjson_obj_get(coinbase_aux, "flags"));
 	if (!flags)
@@ -309,7 +326,7 @@ int get_blockcount(connsock_t *cs)
 		LOGWARNING("Failed to get result in json response to getblockcount");
 		goto out;
 	}
-	ret = yyjson_get_num(res_val);
+	ret = yyjson_get_int(res_val);
 out:
 	yyjson_doc_free(doc);
 	return ret;
@@ -411,11 +428,11 @@ int submit_block(connsock_t *cs, const char *params)
 	const char *res_ret;
 	yyjson_doc *doc;
 	char *rpc_req;
-	int len, ret = -1;
+	int ret = -1;
 
-	len = strlen(params) + 64;
-	rpc_req = ckalloc(len);
-	sprintf(rpc_req, "{\"method\": \"submitblock\", \"params\": [\"%s\"]}\n", params);
+	rpc_req = rpc_req_string("submitblock", params);
+	if (unlikely(!rpc_req))
+		return ret;
 	doc = yyjson_rpc_call(cs, rpc_req);
 	dealloc(rpc_req);
 	if (!doc) {
@@ -456,16 +473,15 @@ out:
 void precious_block(connsock_t *cs, const char *params)
 {
 	char *rpc_req;
-	int len;
 
 	if (unlikely(!cs->alive)) {
 		LOGDEBUG("Failed to submit_txn due to connsock dead");
 		return;
 	}
 
-	len = strlen(params) + 64;
-	rpc_req = ckalloc(len);
-	sprintf(rpc_req, "{\"method\": \"preciousblock\", \"params\": [\"%s\"]}\n", params);
+	rpc_req = rpc_req_string("preciousblock", params);
+	if (unlikely(!rpc_req))
+		return;
 	yyjson_rpc_msg(cs, rpc_req);
 	dealloc(rpc_req);
 }
@@ -473,16 +489,15 @@ void precious_block(connsock_t *cs, const char *params)
 void submit_txn(connsock_t *cs, const char *params)
 {
 	char *rpc_req;
-	int len;
 
 	if (unlikely(!cs->alive)) {
 		LOGDEBUG("Failed to submit_txn due to connsock dead");
 		return;
 	}
 
-	len = strlen(params) + 64;
-	rpc_req = ckalloc(len);
-	sprintf(rpc_req, "{\"method\": \"sendrawtransaction\", \"params\": [\"%s\"]}\n", params);
+	rpc_req = rpc_req_string("sendrawtransaction", params);
+	if (unlikely(!rpc_req))
+		return;
 	yyjson_rpc_msg(cs, rpc_req);
 	dealloc(rpc_req);
 }
@@ -498,7 +513,9 @@ char *get_txn(connsock_t *cs, const char *hash)
 		goto out;
 	}
 
-	ASPRINTF(&rpc_req, "{\"method\": \"getrawtransaction\", \"params\": [\"%s\"]}\n", hash);
+	rpc_req = rpc_req_string("getrawtransaction", hash);
+	if (unlikely(!rpc_req))
+		goto out;
 	doc = yyjson_rpc_response(cs, rpc_req);
 	dealloc(rpc_req);
 	if (!doc) {

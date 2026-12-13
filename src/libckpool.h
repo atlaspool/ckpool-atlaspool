@@ -240,7 +240,7 @@ void logmsg(int loglevel, const char *fmt, ...);
 	LEN = strlen(BUF); \
 	while (LEN > 0) { \
 		char tmp42[__siz] = {}; \
-		int CPY = MIN(LEN, DEFLOGBUFSIZ - 2); \
+		int CPY = MIN(LEN, (__siz) - 1); \
 		memcpy(tmp42, BUF + OFFSET, CPY); \
 		logmsg(__lvl, "%s", tmp42);\
 		OFFSET += CPY; \
@@ -565,12 +565,26 @@ bool url_from_serverurl(char *serverurl, char *newurl, char *newport);
 bool url_from_socket(const int sockd, char *url, char *port);
 
 void keep_sockalive(int fd);
+void user_timeout_socket(int fd, const unsigned int ms);
 void nolinger_socket(int fd);
 void noblock_socket(int fd);
 void block_socket(int fd);
 void _close(int *fd, const char *file, const char *func, const int line);
 #define _Close(FD) _close(FD, __FILE__, __func__, __LINE__)
 #define Close(FD) _close(&FD, __FILE__, __func__, __LINE__)
+
+/* Convert to int64_t, saturating rather than raising FE_INVALID, which ckpool
+ * makes fatal, for values out of its range. NaN gives 0. */
+static inline int64_t double_to_i64_sat(const double d)
+{
+	if (d != d)
+		return 0;
+	if (d >= 9223372036854775808.0)
+		return INT64_MAX;
+	if (d <= -9223372036854775808.0)
+		return INT64_MIN;
+	return (int64_t)d;
+}
 int bind_socket(char *url, char *port);
 int connect_socket(char *url, char *port);
 int round_trip(char *url);
@@ -585,6 +599,7 @@ int _open_unix_client(const char *server_path, const char *file, const char *fun
 int wait_close(int sockd, int timeout);
 int wait_read_select(int sockd, float timeout);
 int read_length(int sockd, void *buf, int len);
+int read_length_timeout(int sockd, void *buf, int len, int timeout);
 /* Largest message accepted over the unix socket IPC. Control plane messages
  * are tiny; a block submission carries the full block as hex and is the
  * largest, at roughly 8MB for a full mainnet block, so leave ample headroom. */
@@ -632,11 +647,13 @@ bool _validhex(const char *buf, const char *file, const char *func, const int li
 bool _hex2bin(void *p, const void *vhexstr, size_t len, const char *file, const char *func, const int line);
 #define hex2bin(p, vhexstr, len) _hex2bin(p, vhexstr, len, __FILE__, __func__, __LINE__)
 char *http_base64(const char *src);
+void address_source(char source[INET6_ADDRSTRLEN], const char *address);
 char *bin2base64(const uchar *src, const size_t len);
 uchar *base642bin(const char *src, size_t *outlen);
 void b58tobin(char *b58bin, const char *b58);
 int safecmp(const char *a, const char *b);
 bool cmdmatch(const char *buf, const char *cmd);
+const char *cmdarg(const char *buf, const char *cmd);
 
 int address_to_txn(char *p2h, const char *addr, const bool script, const bool segwit);
 bool txn_to_address(char *addr, const size_t alen, const uchar *script, const int slen,

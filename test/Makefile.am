@@ -1,17 +1,27 @@
 AM_CPPFLAGS = -I$(top_srcdir)/src -I$(top_builddir)
 LDADD = $(top_srcdir)/src/libckpool.a
 
-check_PROGRAMS = sha256 validate_address reject_stats share_table base64
-TESTS = sha256 validate_address reject_stats share_table base64
+check_PROGRAMS = sha256 validate_address reject_stats share_table base64 cmdarg api_reply api_handlers
+TESTS = sha256 validate_address reject_stats share_table base64 cmdarg api_reply api_handlers web.sh
+# The ckproxy web interface, in Python; skipped without python 3.9 or later
+EXTRA_DIST = web.sh
 
 sha256_SOURCES = sha256.c
 base64_SOURCES = base64.c
+cmdarg_SOURCES = cmdarg.c
+# Replies only; no ckpool is started.
+api_reply_SOURCES = api_reply.c $(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c
 # Include the stratifier to exercise its actual per-client accounting path;
 # discard unrelated server entry points and their dependencies when linking.
 reject_stats_SOURCES = reject_stats.c
 reject_stats_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
 reject_stats_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
 reject_stats_LDFLAGS = -Wl,--gc-sections
+# The stratifier's API handlers, replying through the real reply path.
+api_handlers_SOURCES = api_handlers.c $(top_srcdir)/src/yyjson.c $(top_srcdir)/src/yyjson_util.c
+api_handlers_CPPFLAGS = $(AM_CPPFLAGS) -I$(top_srcdir)/ipc/mining
+api_handlers_CFLAGS = $(AM_CFLAGS) $(CFLAGS) -ffunction-sections -fdata-sections
+api_handlers_LDFLAGS = -Wl,--gc-sections
 
 # ATLASPOOL: deferred workbase/share table cleanup (add_base off the block path).
 # Same stratifier include as reject_stats; yyjson is needed to free workbases.

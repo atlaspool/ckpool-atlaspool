@@ -35,11 +35,28 @@ struct sv2_work_snap {
  * If instance_id is non-zero and btcsolo, coinb2 is that user's generation. */
 bool stratifier_sv2_snapshot_work(struct sv2_work_snap *out, int64_t instance_id);
 
+/* For sending work to many channels at once: copy what they have in common
+ * from the current workbase once, holding it until stratifier_sv2_put_base().
+ * Then for each, stratifier_sv2_user_work() fills in a copy of that base for
+ * its session, with the merkle root of a standard channel's coinbase if
+ * merkle_root is given. */
+bool stratifier_sv2_get_base(struct sv2_work_snap *out, void **wbref);
+bool stratifier_sv2_user_work(void *wbref, int64_t instance_id, struct sv2_work_snap *snap,
+			      uint8_t merkle_root[32]);
+void stratifier_sv2_put_base(void *wbref);
+
 /* Allocate a unique extranonce prefix of len bytes (2-8) from the same
  * global enonce1 counter SV1 clients use, guaranteeing no overlap between
  * any SV1 client or SV2 channel on the same workbase. False if stratifier
  * is not yet initialised. */
 bool stratifier_sv2_alloc_enonce1(uint8_t *out, int len);
+
+/* If username is an existing address based user, get its script type. */
+bool stratifier_user_address(const char *username, bool *script, bool *segwit);
+
+/* Can the account in user_identity be looked up without asking bitcoind? If
+ * not, stratifier_sv2_open_session() may block on it for a long time. */
+bool stratifier_sv2_identity_resolved(const char *user_identity);
 
 /* Create authorised stratum_instance for an SV2 channel. On success fills
  * *out_instance_id. Returns false if auth rejected (e.g. invalid solo address). */

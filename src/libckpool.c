@@ -67,10 +67,21 @@ void rename_proc(const char *name)
 	prctl(PR_SET_NAME, buf, 0, 0, 0);
 }
 
+/* Threads keep large buffers on their stacks, which fit glibc's default 8MiB
+ * but not every libc's, such as musl's 128KiB, so never give them less */
+#define MIN_THREAD_STACK	(8 << 20)
+
 void create_pthread(pthread_t *thread, void *(*start_routine)(void *), void *arg)
 {
-	int ret = pthread_create(thread, NULL, start_routine,  arg);
+	pthread_attr_t attr;
+	size_t stacksize = 0;
+	int ret;
 
+	pthread_attr_init(&attr);
+	if (!pthread_attr_getstacksize(&attr, &stacksize) && stacksize < MIN_THREAD_STACK)
+		pthread_attr_setstacksize(&attr, MIN_THREAD_STACK);
+	ret = pthread_create(thread, &attr, start_routine, arg);
+	pthread_attr_destroy(&attr);
 	if (unlikely(ret))
 		quit(1, "Failed to pthread_create");
 }
@@ -641,6 +652,19 @@ void keep_sockalive(int fd)
 	setsockopt(fd, SOL_TCP, TCP_KEEPINTVL, &tcp_keepintvl, sizeof(tcp_keepintvl));
 }
 
+/* Close a connection once data sent on it has gone unacknowledged for ms, or
+ * couldn't be sent for that long because the peer stopped reading. Without
+ * this, a peer that vanished without closing the connection keeps it open
+ * until the kernel gives up retransmitting, which takes about 16 minutes by
+ * default, as data regularly sent to it stops keepalive ever running. A live
+ * peer acknowledges whatever reaches it, so this never closes one for being
+ * idle. */
+void user_timeout_socket(int fd, const unsigned int ms)
+{
+	if (unlikely(setsockopt(fd, SOL_TCP, TCP_USER_TIMEOUT, &ms, sizeof(ms))))
+		LOGDEBUG("Failed to set TCP_USER_TIMEOUT on socket %d", fd);
+}
+
 void nolinger_socket(int fd)
 {
 	const struct linger so_linger = { 1, 0 };
@@ -876,9 +900,10 @@ void _close_unix_socket(int *sockd, const char *server_path)
 	_Close(sockd);
 }
 
+/* Open a unix socket at server_path only its owner can use, which it can
+ * then give its group as it needs. */
 int _open_unix_server(const char *server_path, const char *file, const char *func, const int line)
 {
-	mode_t mode = S_IRWXU | S_IRWXG; // Owner+Group RWX
 	struct sockaddr_un serveraddr;
 	int sockd = -1, len, ret;
 	struct stat buf;
@@ -894,7 +919,7 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 		goto out;
 	}
 
-	if (!stat(server_path, &buf)) {
+	if (!lstat(server_path, &buf)) {
 		if ((buf.st_mode & S_IFMT) == S_IFSOCK) {
 			ret = unlink(server_path);
 			if (ret) {
@@ -918,6 +943,15 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 	serveraddr.sun_family = AF_UNIX;
 	strcpy(serveraddr.sun_path, server_path);
 
+	/* Linux creates it with the socket's own mode, less the umask, so no
+	 * one else ever has access, not even between bind and chmod. The
+	 * umask itself is the whole process's, so is left alone. */
+	if (unlikely(fchmod(sockd, S_IRWXU))) {
+		LOGERR("Failed to set socket mode in open_unix_server");
+		close(sockd);
+		sockd = -1;
+		goto out;
+	}
 	ret = bind(sockd, (struct sockaddr *)&serveraddr, sizeof(serveraddr));
 	if (unlikely(ret < 0)) {
 		LOGERR("Failed to bind to socket in open_unix_server");
@@ -926,9 +960,13 @@ int _open_unix_server(const char *server_path, const char *file, const char *fun
 		goto out;
 	}
 
-	ret = chmod(server_path, mode);
-	if (unlikely(ret < 0))
-		LOGERR("Failed to set mode in open_unix_server - continuing");
+	ret = chmod(server_path, S_IRWXU);
+	if (unlikely(ret < 0)) {
+		LOGERR("Failed to set mode in open_unix_server");
+		close_unix_socket(sockd, server_path);
+		sockd = -1;
+		goto out;
+	}
 
 	ret = listen(sockd, SOMAXCONN);
 	if (unlikely(ret < 0)) {
@@ -1017,6 +1055,35 @@ int wait_read_select(int sockd, float timeout)
 	return ret;
 }
 
+/* Read exactly len bytes, giving up after timeout seconds in all, however
+ * slowly they trickle in. Returns len, or -1 on failure or timeout. */
+int read_length_timeout(int sockd, void *buf, int len, int timeout)
+{
+	ts_t start, now;
+	int ret, ofs = 0;
+
+	if (unlikely(len < 1 || sockd < 0))
+		return -1;
+	/* Not the wall clock, which can be stepped */
+	clock_gettime(CLOCK_MONOTONIC, &start);
+	while (ofs < len) {
+		double left;
+
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		left = timeout - ((double)(now.tv_sec - start.tv_sec) +
+				  (now.tv_nsec - start.tv_nsec) / 1e9);
+		if (left <= 0 || wait_read_select(sockd, left) < 1)
+			return -1;
+		ret = recv(sockd, buf + ofs, len - ofs, MSG_DONTWAIT);
+		if (ret == 0 || (ret < 0 && errno != EAGAIN && errno != EWOULDBLOCK &&
+				 errno != EINTR))
+			return -1;
+		if (ret > 0)
+			ofs += ret;
+	}
+	return len;
+}
+
 int read_length(int sockd, void *buf, int len)
 {
 	int ret, ofs = 0;
@@ -1037,6 +1104,16 @@ int read_length(int sockd, void *buf, int len)
 	return ofs;
 }
 
+/* Each part of a message has to arrive within its timeout, however slowly it
+ * trickles in, or one peer could hold up the thread reading it for good. No
+ * timeout waits as long as it takes. */
+static int read_unix_length(int sockd, void *buf, int len, int timeout)
+{
+	if (timeout > 0)
+		return read_length_timeout(sockd, buf, len, timeout);
+	return read_length(sockd, buf, len);
+}
+
 /* Use a standard message across the unix sockets:
  * 4 byte length of message as little endian encoded uint32_t followed by the
  * string. Return NULL in case of failure. */
@@ -1046,14 +1123,8 @@ char *_recv_unix_msg(int sockd, int timeout1, int timeout2, const char *file, co
 	uint32_t msglen;
 	int ret, ern;
 
-	ret = wait_read_select(sockd, timeout1);
-	if (unlikely(ret < 1)) {
-		ern = errno;
-		LOGERR("Select1 failed in recv_unix_msg (%d)", ern);
-		goto out;
-	}
 	/* Get message length */
-	ret = read_length(sockd, &msglen, 4);
+	ret = read_unix_length(sockd, &msglen, 4, timeout1);
 	if (unlikely(ret < 4)) {
 		ern = errno;
 		LOGERR("Failed to read 4 byte length in recv_unix_msg (%d?)", ern);
@@ -1069,24 +1140,11 @@ char *_recv_unix_msg(int sockd, int timeout1, int timeout2, const char *file, co
 		LOGWARNING("Invalid message length %u sent to recv_unix_msg", msglen);
 		goto out;
 	}
-	ret = wait_read_select(sockd, timeout2);
-	if (unlikely(ret < 1)) {
-		ern = errno;
-		LOGERR("Select2 failed in recv_unix_msg (%d)", ern);
-		goto out;
-	}
-	/* Bound the body read. It is a blocking MSG_WAITALL loop issued from
-	 * the single threaded accept loops, so a peer that sends a length then
-	 * stalls would otherwise freeze all pool IPC indefinitely. */
-	{
-		struct timeval tv;
-
-		tv.tv_sec = timeout2 > 0 ? timeout2 : 60;
-		tv.tv_usec = 0;
-		setsockopt(sockd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-	}
+	/* Bound the body read too, as it is issued from the single threaded
+	 * accept loops, so a peer that sends a length then stalls would
+	 * otherwise freeze all pool IPC indefinitely. */
 	buf = ckzalloc(msglen + 1);
-	ret = read_length(sockd, buf, msglen);
+	ret = read_unix_length(sockd, buf, msglen, timeout2 > 0 ? timeout2 : 60);
 	if (unlikely(ret < 0 || (uint32_t)ret < msglen)) {
 		ern = errno;
 		LOGERR("Failed to read %u bytes in recv_unix_msg (%d?)", msglen, ern);
@@ -1163,6 +1221,13 @@ bool _send_unix_msg(int sockd, const char *buf, int timeout, const char *file, c
 		goto out;
 	}
 	msglen = htole32(len);
+	/* A peer that doesn't read would otherwise hold up this thread for
+	 * good once its socket buffer is full */
+	if (timeout > 0) {
+		struct timeval tv = { timeout, 0 };
+
+		setsockopt(sockd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+	}
 	ret = wait_write_select(sockd, timeout);
 	if (unlikely(ret < 1)) {
 		ern = errno;
@@ -1225,6 +1290,8 @@ bool _recv_unix_data(int sockd, struct msghdr *msg, const char *file, const char
 	bool retval = false;
 	int ret;
 
+	if (unlikely(sockd < 0))
+		goto out;
 	ret = wait_read_select(sockd, UNIX_READ_TIMEOUT);
 	if (unlikely(ret < 1)) {
 		LOGERR("Select1 failed in recv_unix_data");
@@ -1243,7 +1310,8 @@ out:
 	return retval;
 }
 
-#define CONTROLLLEN CMSG_LEN(sizeof(int))
+/* Room for one fd's control message, aligned for the next as it must be */
+#define CONTROLLLEN CMSG_SPACE(sizeof(int))
 #define MAXLINE 4096
 
 /* Send a msghdr containing fd via the unix socket sockd */
@@ -1267,7 +1335,7 @@ bool _send_fd(int fd, int sockd, const char *file, const char *func, const int l
 	msg.msg_control = cmptr;
 	cmptr->cmsg_level = SOL_SOCKET;
 	cmptr->cmsg_type = SCM_RIGHTS;
-	cmptr->cmsg_len = CONTROLLLEN;
+	cmptr->cmsg_len = CMSG_LEN(sizeof(int));
 	cm = (int *)CMSG_DATA(cmptr);
 	*cm = fd;
 	buf[1] = 0;
@@ -1286,13 +1354,14 @@ int _get_fd(int sockd, const char *file, const char *func, const int line)
 	char buf[MAXLINE];
 	struct iovec iov[1];
 	struct msghdr msg;
-	struct cmsghdr *cmptr = ckzalloc(CONTROLLLEN);
-	int *cm;
+	struct cmsghdr *cmptr = ckzalloc(CONTROLLLEN), *cmsg;
 
 	memset(&msg, 0, sizeof(struct msghdr));
 	iov[0].iov_base = buf;
 	iov[0].iov_len = sizeof(buf);
 	msg.msg_iov = iov;
+	/* With no iovec, nothing is read, and the fd with it is lost */
+	msg.msg_iovlen = 1;
 	msg.msg_name = NULL;
 	msg.msg_namelen = 0;
 	msg.msg_control = cmptr;
@@ -1303,13 +1372,14 @@ int _get_fd(int sockd, const char *file, const char *func, const int line)
 		 * return fd 0 (stdin) as if the transfer succeeded. */
 		goto out;
 	}
-	if (unlikely(msg.msg_controllen < sizeof(struct cmsghdr) ||
-		     cmptr->cmsg_len < CONTROLLLEN)) {
+	cmsg = CMSG_FIRSTHDR(&msg);
+	if (unlikely(!cmsg || (msg.msg_flags & MSG_CTRUNC) ||
+		     cmsg->cmsg_len < CMSG_LEN(sizeof(int)) || cmsg->cmsg_level != SOL_SOCKET ||
+		     cmsg->cmsg_type != SCM_RIGHTS)) {
 		LOGERR("Missing fd control message in get_fd from %s %s:%d", file, func, line);
 		goto out;
 	}
-	cm = (int *)CMSG_DATA(cmptr);
-	newfd = *cm;
+	memcpy(&newfd, CMSG_DATA(cmsg), sizeof(newfd));
 out:
 	free(cmptr);
 	return newfd;
@@ -1402,7 +1472,7 @@ void realloc_strcat(char **ptr, const char *s)
 	void *new_ptr;
 	char *ofs;
 
-	if (unlikely(!*s)) {
+	if (unlikely(!s || !*s)) {
 		LOGWARNING("Passed empty pointer to realloc_strcat");
 		return;
 	}
@@ -1437,10 +1507,12 @@ void realloc_strcat(char **ptr, const char *s)
 
 void trail_slash(char **buf)
 {
-	int ofs;
+	size_t len;
 
-	ofs = strlen(*buf) - 1;
-	if (memcmp(*buf + ofs, "/", 1))
+	if (unlikely(!buf || !*buf))
+		return;
+	len = strlen(*buf);
+	if (!len || (*buf)[len - 1] != '/')
 		realloc_strcat(buf, "/");
 }
 
@@ -1565,6 +1637,13 @@ const char *workername_error(const char *workername)
 		return "Empty username parameter";
 	if (strchr(workername, '/'))
 		return "Invalid character in username";
+	/* Commas separate a user from its password passing it on, and control
+	 * characters have no place in one */
+	for (; *workername; workername++) {
+		if (*workername == ',' || (unsigned char)*workername < 0x20 ||
+		    *workername == 0x7f)
+			return "Invalid character in username";
+	}
 	return NULL;
 }
 
@@ -1710,17 +1789,32 @@ bool cmdmatch(const char *buf, const char *cmd)
 	return !strncasecmp(buf, cmd, cmdlen);
 }
 
+/* The argument of command cmd in buf: whatever follows the command name and
+ * the single separator after it, or an empty string for the bare command,
+ * whose terminator is the last byte received. Also empty if buf is not that
+ * command at all, so it is safe without a cmdmatch() first. */
+const char *cmdarg(const char *buf, const char *cmd)
+{
+	size_t cmdlen = strlen(cmd);
+
+	if (unlikely(!cmdmatch(buf, cmd)) || !buf[cmdlen])
+		return "";
+	return buf + cmdlen + 1;
+}
+
 
 static const char base64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 /* Return a malloced string of *src encoded into mime base 64 */
-char *http_base64(const char *src)
+char *http_base64(const char *source)
 {
+	/* Unsigned, or bytes above 0x7f would be sign extended */
+	const unsigned char *src = (const unsigned char *)source;
 	char *str, *dst;
 	size_t l, hlen;
 	int t, r;
 
-	l = strlen((const char *)src);
+	l = strlen(source);
 	hlen = ((l + 2) / 3) * 4 + 1;
 	str = ckalloc(hlen);
 	dst = str;
@@ -1759,6 +1853,26 @@ char *http_base64(const char *src)
 	}
 	*dst = 0;
 	return (str);
+}
+
+/* What per source limits should treat address as: an IPv4 address itself, or
+ * the /64 of an IPv6 address since a single host is commonly given all of one.
+ * An IPv4 mapped address is the IPv4 address it carries, as they all share one
+ * /64. Anything that isn't an address is used as is. */
+void address_source(char source[INET6_ADDRSTRLEN], const char *address)
+{
+	struct in6_addr in6;
+
+	if (inet_pton(AF_INET6, address, &in6) == 1) {
+		if (IN6_IS_ADDR_V4MAPPED(&in6)) {
+			inet_ntop(AF_INET, &in6.s6_addr[12], source, INET6_ADDRSTRLEN);
+			return;
+		}
+		memset(&in6.s6_addr[8], 0, 8);
+		inet_ntop(AF_INET6, &in6, source, INET6_ADDRSTRLEN);
+		return;
+	}
+	snprintf(source, INET6_ADDRSTRLEN, "%s", address);
 }
 
 /* Binary safe base64 encoding of len bytes of src into a newly allocated
@@ -1950,20 +2064,35 @@ static int address_to_scripttxn(char *psh, const char *addr)
 
 static int segaddress_to_txn(char *p2h, const char *addr)
 {
-	int data_len, witdata_len = 0;
-	char *witdata = &p2h[2];
+	int data_len, witdata_len = 0, padbits;
+	char witdata[64];
 	uint8_t data[84];
 
 	if (unlikely(!bech32_decode(data, sizeof(data), &data_len, addr) || data_len < 1)) {
 		LOGWARNING("Failed to decode bech32 address %s in segaddress_to_txn", addr);
 		return 0;
 	}
+	/* Only what BIP141/173 allow, which also keeps the script within
+	 * 42 bytes for callers: version 0 to 16, a program of 2 to 40 bytes,
+	 * 20 or 32 for version 0, and fewer than 5 padding bits, all zero */
+	padbits = (data_len - 1) * 5 % 8;
+	if (unlikely(data[0] > 16 || padbits > 4 ||
+		     (data[data_len - 1] & ((1 << padbits) - 1)))) {
+		LOGWARNING("Invalid witness version or padding in address %s", addr);
+		return 0;
+	}
+	convert_bits(witdata, &witdata_len, data + 1, data_len - 1);
+	if (unlikely(witdata_len < 2 || witdata_len > 40 ||
+		     (!data[0] && witdata_len != 20 && witdata_len != 32))) {
+		LOGWARNING("Invalid witness program length %d in address %s", witdata_len, addr);
+		return 0;
+	}
 	p2h[0] = data[0];
 	/* Witness version is > 0 */
 	if (p2h[0])
 		p2h[0] += 0x50;
-	convert_bits(witdata, &witdata_len, data + 1, data_len - 1);
 	p2h[1] = witdata_len;
+	memcpy(&p2h[2], witdata, witdata_len);
 	return witdata_len + 2;
 }
 
@@ -2556,6 +2685,10 @@ void suffix_string(double val, char *buf, size_t bufsiz, int sigdigits)
 	bool decimal = true;
 	double dval;
 
+	/* Comparing NaN, or converting it or a negative value below, would be
+	 * a fatal FE_INVALID */
+	if (unlikely(!isfinite(val) || val < 0))
+		val = 0;
 	if (val >= exa) {
 		val /= peta;
 		dval = val / kilo;
@@ -2681,8 +2814,10 @@ void target_from_diff(uchar *target, double diff)
 	uint64_t h64;
 	double d64, dcut64;
 
-	if (unlikely(diff == 0.0)) {
-		/* This shouldn't happen but best we check to prevent a crash */
+	/* Anything this small gives a target too large for its top 64 bits,
+	 * and converting that, or NaN, to an integer raises FE_INVALID, which
+	 * is fatal. Use the easiest target instead. */
+	if (unlikely(!isfinite(diff) || diff < 0.0001)) {
 		memset(target, 0xff, 32);
 		return;
 	}

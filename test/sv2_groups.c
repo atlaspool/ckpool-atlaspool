@@ -30,13 +30,15 @@ struct opened_channel {
 };
 
 static struct opened_channel opened;
-static unsigned int success_count, sessions, session_open_calls;
+static unsigned int success_count, sessions, session_open_calls, open_errors;
 static int64_t expected_client;
 static uint32_t expected_request;
 static void *queued_share;
 static double accounted_diff;
 static uint64_t acknowledged_diff;
 static bool custom_test;
+static unsigned int token_pins, token_unpins;
+static bool sv2_lock_held(void);
 static unsigned int custom_successes;
 
 static void require(bool condition, const char *message)
@@ -52,6 +54,15 @@ void logmsg(int __maybe_unused loglevel, const char __maybe_unused *fmt, ...)
 }
 
 static uint32_t ack_last_seq, ack_count;
+static struct sv2_close_channel closed;
+static unsigned int close_count, set_targets, no_channels;
+
+void connector_sv2_no_channels(int64_t client_id)
+{
+	require(client_id == expected_client, "no channels noted for the wrong connection");
+	require(!sv2_lock_held(), "no channels noted under sv2_lock");
+	no_channels++;
+}
 
 void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen)
 {
@@ -79,6 +90,19 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 		return;
 	}
 	if (frame.msg_type == SV2_MSG_SET_TARGET) {
+		set_targets++;
+		free(plain);
+		return;
+	}
+	if (frame.msg_type == SV2_MSG_CLOSE_CHANNEL) {
+		require(frame.extension_type & SV2_CHANNEL_MSG_BIT, "CloseChannel is a channel message");
+		require(sv2_decode_close_channel(p, end - p, &closed), "decode CloseChannel");
+		close_count++;
+		free(plain);
+		return;
+	}
+	if (frame.msg_type == SV2_MSG_OPEN_MINING_CHANNEL_ERROR) {
+		open_errors++;
 		free(plain);
 		return;
 	}
@@ -99,7 +123,58 @@ void connector_sv2_send_plain(int64_t client_id, uint8_t *plain, size_t plainlen
 	free(plain);
 }
 
-static bool drop_during_open;
+static bool drop_during_open, fail_open;
+static int64_t last_instance;
+/* Instances that work was looked up for, to see which channels got jobs */
+static int64_t pushed[64];
+static unsigned int npushed, tip_changes;
+static bool recording;
+
+static void note_push(int64_t instance_id)
+{
+	if (!recording)
+		return;
+	require(npushed < sizeof(pushed) / sizeof(pushed[0]), "push record space");
+	pushed[npushed++] = instance_id;
+}
+static bool identity_resolved = true;
+/* Queued work is only run when a test asks for it */
+static struct {
+	void (*func)(void *);
+	void *data[SV2_MAX_DEFERRED_GLOBAL + 1];
+	unsigned int count;
+} test_queue;
+
+ckmsgq_t *create_ckmsgq(const char __maybe_unused *name, const void *func)
+{
+	static ckmsgq_t queue;
+
+	test_queue.func = (void (*)(void *))func;
+	return &queue;
+}
+
+bool _ckmsgq_add(ckmsgq_t __maybe_unused *ckmsgq, void *data, bool __maybe_unused head,
+		const char __maybe_unused *file, const char __maybe_unused *func,
+		const int __maybe_unused line)
+{
+	require(test_queue.count < SV2_MAX_DEFERRED_GLOBAL, "queue stays bounded");
+	test_queue.data[test_queue.count++] = data;
+	return true;
+}
+
+static void run_queue(void)
+{
+	unsigned int i, count = test_queue.count;
+
+	test_queue.count = 0;
+	for (i = 0; i < count; i++)
+		test_queue.func(test_queue.data[i]);
+}
+
+bool stratifier_sv2_identity_resolved(const char __maybe_unused *user_identity)
+{
+	return identity_resolved;
+}
 
 bool stratifier_sv2_open_session(int64_t __maybe_unused connector_id,
 		uint32_t __maybe_unused channel_id, const char __maybe_unused *user_identity,
@@ -108,7 +183,11 @@ bool stratifier_sv2_open_session(int64_t __maybe_unused connector_id,
 		double __maybe_unused diff, int64_t *out_instance_id)
 {
 	session_open_calls++;
-	*out_instance_id = ++sessions;
+	if (fail_open)
+		return false;
+	/* Never reused, unlike the number of sessions */
+	*out_instance_id = ++last_instance;
+	sessions++;
 	if (drop_during_open)
 		sv2_strat_drop_client(connector_id);
 	return true;
@@ -128,16 +207,45 @@ bool stratifier_sv2_alloc_enonce1(uint8_t *out, int len)
 
 /* No live pool work is needed to inspect Open.Success. */
 bool stratifier_sv2_snapshot_work(struct sv2_work_snap __maybe_unused *out,
-		int64_t __maybe_unused instance_id)
+		int64_t instance_id)
 {
+	note_push(instance_id);
 	return false;
 }
 
-bool stratifier_sv2_merkle_root(int64_t __maybe_unused instance_id,
+/* A broadcast takes the common work once, then fills it in for each session */
+static unsigned int bases_held, bases_taken;
+
+bool stratifier_sv2_get_base(struct sv2_work_snap *out, void **wbref)
+{
+	memset(out, 0, sizeof(*out));
+	*wbref = &bases_held;
+	bases_held++;
+	bases_taken++;
+	return true;
+}
+
+bool stratifier_sv2_user_work(void *wbref, int64_t instance_id,
+			      struct sv2_work_snap __maybe_unused *snap,
+			      uint8_t __maybe_unused merkle_root[32])
+{
+	require(wbref == &bases_held && bases_held, "work from a held base");
+	note_push(instance_id);
+	return false;
+}
+
+void stratifier_sv2_put_base(void *wbref)
+{
+	require(wbref == &bases_held && bases_held, "base released once");
+	bases_held--;
+}
+
+bool stratifier_sv2_merkle_root(int64_t instance_id,
 		uint8_t __maybe_unused merkle_root_le[32], int64_t __maybe_unused *wb_id_out,
 		uint32_t __maybe_unused *version_out, uint32_t __maybe_unused *ntime_out,
 		uint32_t __maybe_unused *nbits_out, uint8_t __maybe_unused prevhash_out[32])
 {
+	note_push(instance_id);
 	return false;
 }
 
@@ -168,6 +276,7 @@ static void check_connection(int64_t client_id, bool extended_first)
 	struct sv2_setup_connection setup = {0};
 	struct opened_channel channels[8];
 	uint8_t payload[512], target[32], *p;
+	struct sv2_client *c;
 	size_t len;
 	unsigned int before, i, j;
 	bool extended;
@@ -176,7 +285,12 @@ static void check_connection(int64_t client_id, bool extended_first)
 	setup.min_version = setup.max_version = 2;
 	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &setup),
 		"encode setup");
-	send_request(SV2_MSG_SETUP_CONNECTION, payload, len, true);
+	/* A connection is only set up once, then can open more channels */
+	c = client_get(client_id, false);
+	if (!c || !c->setup_ok)
+		send_request(SV2_MSG_SETUP_CONNECTION, payload, len, true);
+	if (c)
+		client_put(c);
 	memset(target, 0xff, sizeof(target));
 	for (i = 0; i < 8; i++) {
 		extended = (i % 2 == 0) == extended_first;
@@ -216,6 +330,7 @@ static void check_job_targets(bool extended)
 {
 	struct sv2_channel *ch;
 	struct sv2_submit_shares_extended sub = {0};
+	struct sv2_custom_job *dead = NULL;
 	uint8_t payload[128];
 	size_t len;
 
@@ -225,11 +340,11 @@ static void check_job_targets(bool extended)
 	ch = channel_find_ref(1, SV2_FIRST_CHANNEL_ID);
 	sv2_strat_set_instance_diff(ch->instance_id, 100);
 	mutex_lock(&sv2_lock);
-	channel_note_job_locked(ch, 1, 1000, false, NULL, 0x20000000, false);
+	channel_note_job_locked(ch, 1, 1000, false, NULL, 0x20000000, false, &dead);
 	mutex_unlock(&sv2_lock);
 	sv2_strat_set_instance_diff(ch->instance_id, 400);
 	mutex_lock(&sv2_lock);
-	channel_note_job_locked(ch, 2, 1001, false, NULL, 0x20000000, false);
+	channel_note_job_locked(ch, 2, 1001, false, NULL, 0x20000000, false, &dead);
 	mutex_unlock(&sv2_lock);
 
 	sub.base.channel_id = ch->channel_id;
@@ -357,13 +472,112 @@ static void check_custom_validation(void)
 	req.coinbase_prefix[1] ^= 1;
 	req.coinbase_prefix_len = 89;
 	check_custom_request(&req, false);
+	req.coinbase_prefix_len = ser_number(req.coinbase_prefix, 700000);
+
+	/* Filling the job ring replaces every custom job, releasing each after
+	 * unlocking */
+	{
+		unsigned int unpins = token_unpins;
+
+		for (i = 0; i < SV2_JOB_RING; i++)
+			check_custom_request(&req, true);
+		require(token_unpins > unpins, "replaced custom jobs released");
+	}
+
+	/* A share on a custom job shares the job, and with it the job's token pin,
+	 * rather than copying it, keeping it after the ring replaces it. Its last
+	 * reference then releases the token, without sv2_lock. */
+	{
+		struct sv2_submit_shares_extended sub = {0};
+		struct sv2_custom_job *cj = ch->custom;
+		struct sv2_share_job *job;
+		uint8_t payload[128];
+		unsigned int pins = token_pins, unpins = token_unpins, refs = cj->refs;
+		size_t len;
+
+		sub.base.channel_id = ch->channel_id;
+		sub.base.sequence_number = 9;
+		sub.base.job_id = ch->active_job_id;
+		sub.base.version = req.version;
+		sub.extranonce_len = ch->extranonce_size;
+		require(sv2_encode_submit_shares_extended(payload, sizeof(payload), &len, &sub),
+			"encode custom share");
+		send_request(SV2_MSG_SUBMIT_SHARES_EXTENDED, payload, len, false);
+		job = queued_share;
+		require(job && job->is_custom && job->custom == cj && cj->refs == refs + 1 &&
+			token_pins == pins, "custom share shares the job and its pin");
+		free_share_job(queued_share);
+		queued_share = NULL;
+		require(cj->refs == refs && token_unpins == unpins, "and gives it back");
+
+		send_request(SV2_MSG_SUBMIT_SHARES_EXTENDED, payload, len, false);
+		job = queued_share;
+		require(job && job->custom == cj, "custom share queued again");
+		for (i = 0; i < SV2_JOB_RING; i++)
+			check_custom_request(&req, true);
+		/* The others the ring held are released */
+		require(ch->custom != cj && cj->refs == 1, "replaced job lives on for the share");
+		unpins = token_unpins;
+		free_share_job(queued_share);
+		queued_share = NULL;
+		require(token_unpins == unpins + 1, "its last reference releases the token");
+	}
+	/* A new tip clears custom jobs, releasing them after unlocking */
+	require(ch->custom && token_pins > token_unpins, "custom jobs still held");
+	sv2_strat_on_work_update(true);
+	require(!ch->custom, "tip change clears custom jobs");
+	/* Dropping a channel releases its custom jobs once it's freed */
+	check_custom_request(&req, true);
+	require(ch->custom && token_pins > token_unpins, "new custom job held");
 	channel_put(ch);
 	sv2_strat_drop_all();
+	require(token_pins == token_unpins, "every pinned token unpinned");
 	custom_test = false;
+}
+
+/* Every index has exactly the open channels it should, and no others */
+static void check_indexes(void)
+{
+	unsigned int instances = 0, batches = 0, listed = 0, batched = 0;
+	struct sv2_channel *ch, *tmp, *found;
+	struct sv2_client *c, *ctmp;
+
+	HASH_ITER(hh, sv2_channels, ch, tmp) {
+		HASH_FIND(inst_hh, sv2_instances, &ch->instance_id, sizeof(ch->instance_id), found);
+		require(found == (ch->instance_id ? ch : NULL), "found by instance");
+		require(ch->source && !ch->batch_prev == !ch->batch_count,
+			"listed only while it has a batch");
+		instances += !!ch->instance_id;
+		batches += !!ch->batch_count;
+	}
+	HASH_ITER(hh, sv2_clients, c, ctmp) {
+		DL_FOREACH2(c->open_channels, ch, client_next) {
+			require(ch->client_id == c->client_id, "listed by its own client");
+			HASH_FIND(hh, sv2_channels, &ch->key, sizeof(ch->key), found);
+			require(found == ch, "client only lists open channels");
+			listed++;
+		}
+	}
+	DL_FOREACH2(sv2_batches, ch, batch_next) {
+		require(ch->source && ch->batch_count, "only open channels are flushed");
+		batched++;
+	}
+	require(listed == HASH_COUNT(sv2_channels) &&
+		HASH_CNT(inst_hh, sv2_instances) == instances &&
+		batched == batches && sv2_batch_count == batches, "nothing missing or left over");
+}
+
+/* Anything left over here would eventually lock out all SV2 clients */
+static void require_nothing_used(void)
+{
+	check_indexes();
+	require(!sv2_channels && !sv2_channel_slots && !sv2_sources && !sv2_deferred_opens &&
+		!sv2_instances && !sv2_batches && !sessions, "everything used was given back");
 }
 
 static void check_admission_limits(void)
 {
+	struct sv2_source *source;
 	struct sv2_client *c;
 	unsigned int i;
 
@@ -387,9 +601,388 @@ static void check_admission_limits(void)
 	for (i = 0; i < SV2_MAX_CHANNELS_CLIENT / 8; i++)
 		check_connection(1, true);
 	c = client_get(1, false);
-	require(!alloc_channel_id(c), "channel admission cap");
+	require(c->channels == SV2_MAX_CHANNELS_CLIENT && !reserve_channel(c, &source),
+		"channel admission cap");
 	client_put(c);
 	sv2_strat_drop_all();
+	require_nothing_used();
+}
+
+static void setup_client(int64_t id, const char *address)
+{
+	struct sv2_setup_connection setup = { .min_version = 2, .max_version = 2 };
+	uint8_t payload[512];
+	size_t len;
+
+	expected_client = id;
+	sv2_strat_note_client(id, address, 0);
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &setup),
+		"encode setup");
+	send_request(SV2_MSG_SETUP_CONNECTION, payload, len, true);
+}
+
+enum open_result { OPENED, REFUSED, WAITING };
+
+/* Open a channel and report what happened to it straight away. junk is how
+ * many bytes to add to the end of the message. */
+static enum open_result open_channel(int64_t id, bool extended, unsigned int junk)
+{
+	unsigned int before = success_count, queued = test_queue.count;
+	uint8_t *payload = ckzalloc(512 + junk), target[32], *p = payload, *frame, *reply;
+	struct sv2_frame header;
+	size_t framelen, replylen;
+
+	expected_client = id;
+	expected_request = 1;
+	memset(target, 0xff, sizeof(target));
+	sv2_write_u32(&p, 1);
+	sv2_write_str0_255(&p, "worker");
+	sv2_write_f32(&p, 0);
+	sv2_write_u256(&p, target);
+	if (extended)
+		sv2_write_u16(&p, 0);
+	require(sv2_build_frame(0, extended ? SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL :
+				SV2_MSG_OPEN_STANDARD_MINING_CHANNEL, payload,
+				p - payload + junk, &frame, &framelen), "open frame");
+	reply = sv2_strat_handle_frame(id, frame, framelen, &replylen);
+	free(payload);
+	free(frame);
+	if (reply) {
+		require(sv2_decode_header(reply, replylen, &header) &&
+			header.msg_type == SV2_MSG_OPEN_MINING_CHANNEL_ERROR &&
+			success_count == before && test_queue.count == queued,
+			"refused open only replies with an error");
+		free(reply);
+		return REFUSED;
+	}
+	if (success_count == before + 1)
+		return OPENED;
+	require(success_count == before && test_queue.count == queued + 1, "open is waiting");
+	return WAITING;
+}
+
+static void check_source_limits(void)
+{
+	unsigned int i;
+
+	/* One source can't get past its limit with more connections */
+	ckpool.sv2_max_source_channels = 6;
+	setup_client(1, "192.0.2.1");
+	setup_client(2, "::ffff:192.0.2.1");
+	setup_client(3, "192.0.2.2");
+	for (i = 0; i < 6; i++)
+		require(open_channel(1 + i % 2, i & 2, 0) == OPENED, "source within its limit");
+	require(open_channel(1, false, 0) == REFUSED && open_channel(2, true, 0) == REFUSED,
+		"source limit covers all of its connections");
+	require(open_channel(3, true, 0) == OPENED, "another source isn't affected");
+	close_channels(2, SV2_FIRST_CHANNEL_ID);
+	require(open_channel(1, true, 0) == OPENED && open_channel(1, true, 0) == REFUSED,
+		"closing a channel makes room for one more");
+	sv2_strat_drop_client(1);
+	setup_client(4, "192.0.2.1");
+	require(open_channel(4, false, 0) == OPENED, "disconnecting makes room");
+	sv2_strat_drop_all();
+	require_nothing_used();
+
+	/* A source limited by its /64 */
+	ckpool.sv2_max_source_channels = 1;
+	setup_client(1, "2001:db8::1");
+	setup_client(2, "2001:db8::2");
+	setup_client(3, "2001:db8:0:1::1");
+	require(open_channel(1, false, 0) == OPENED && open_channel(2, false, 0) == REFUSED &&
+		open_channel(3, false, 0) == OPENED, "IPv6 sources are a /64");
+	sv2_strat_drop_all();
+	require_nothing_used();
+
+	/* Pool limit, then every way an open can fail has to give back its slot */
+	ckpool.sv2_max_source_channels = 0;
+	ckpool.sv2_max_channels = 2;
+	setup_client(1, "192.0.2.1");
+	setup_client(2, "192.0.2.2");
+	fail_open = true;
+	for (i = 0; i < 4; i++)
+		require(open_channel(1, i & 1, 0) == REFUSED, "failed session refuses the channel");
+	fail_open = false;
+	require(open_channel(1, false, 0) == OPENED && open_channel(2, true, 0) == OPENED &&
+		open_channel(1, true, 0) == REFUSED, "configured pool limit");
+	sv2_strat_drop_all();
+	require_nothing_used();
+	ckpool.sv2_max_channels = 0;
+	require(max_channels() == 4096 && max_source_channels() == 512, "default limits");
+	ckpool.sv2_max_channels = 100;
+	require(max_source_channels() == SV2_MAX_CHANNELS_CLIENT,
+		"by default a source can use all of one connection");
+	ckpool.sv2_max_channels = 0;
+}
+
+static void check_deferred_opens(void)
+{
+	unsigned int i, calls;
+
+	setup_client(1, "192.0.2.1");
+	identity_resolved = false;
+	for (i = 0; i < 2; i++) {
+		calls = session_open_calls;
+		/* A message padded with junk must not all be kept */
+		require(open_channel(1, i, 100000) == WAITING && session_open_calls == calls,
+			"unknown account doesn't open on the event thread");
+		require(((struct sv2_deferred_open *)test_queue.data[0])->len == SV2_MAX_OPEN_PAYLOAD,
+			"queued open is bounded");
+		run_queue();
+		require(session_open_calls == calls + 1, "queued open is handled");
+	}
+	require(sv2_channel_slots == 2 && !sv2_deferred_opens, "queued opens succeed");
+
+	/* Known accounts don't wait behind it */
+	require(open_channel(1, false, 0) == WAITING, "unknown account waits");
+	identity_resolved = true;
+	require(open_channel(1, false, 0) == OPENED, "known account doesn't wait");
+	identity_resolved = false;
+	fail_open = true;
+	i = open_errors;
+	run_queue();
+	require(open_errors == i + 1, "queued open can still be refused");
+	fail_open = false;
+
+	/* Disconnected while queued, even if its id is in use again */
+	require(open_channel(1, false, 0) == WAITING, "open queued before disconnect");
+	sv2_strat_drop_client(1);
+	setup_client(1, "192.0.2.1");
+	calls = session_open_calls;
+	run_queue();
+	require(session_open_calls == calls, "disconnected client's open is discarded");
+
+	/* Disconnected while it's being handled */
+	require(open_channel(1, true, 0) == WAITING, "open queued before disconnect");
+	drop_during_open = true;
+	run_queue();
+	drop_during_open = false;
+	require_nothing_used();
+
+	/* One source can't fill the queue, however many connections it has */
+	setup_client(2, "192.0.2.2");
+	setup_client(3, "192.0.2.2");
+	for (i = 0; i < SV2_MAX_DEFERRED_SOURCE; i++)
+		require(open_channel(2 + (i & 1), false, 0) == WAITING, "source within queue limit");
+	require(open_channel(2, false, 0) == REFUSED && open_channel(3, true, 0) == REFUSED,
+		"source queue limit covers all of its connections");
+	setup_client(4, "192.0.2.4");
+	require(open_channel(4, false, 0) == WAITING, "another source can still queue");
+	sv2_strat_drop_all();
+	run_queue();
+	require_nothing_used();
+
+	/* The queue as a whole is bounded as well */
+	for (i = 0; i < SV2_MAX_DEFERRED_GLOBAL; i++) {
+		char address[32];
+
+		if (!(i % SV2_MAX_DEFERRED_SOURCE)) {
+			snprintf(address, sizeof(address), "198.51.100.%u",
+				 i / SV2_MAX_DEFERRED_SOURCE);
+			setup_client(100 + i / SV2_MAX_DEFERRED_SOURCE, address);
+		}
+		require(open_channel(100 + i / SV2_MAX_DEFERRED_SOURCE, false, 0) == WAITING,
+			"within total queue limit");
+	}
+	setup_client(5, "192.0.2.5");
+	require(open_channel(5, false, 0) == REFUSED, "total queue limit");
+	sv2_strat_drop_all();
+	run_queue();
+	require_nothing_used();
+	identity_resolved = true;
+}
+
+/* dropidle closes only the idle session's channel, telling the client */
+static void check_close_idle(void)
+{
+	struct sv2_channel *idle, *busy;
+	int64_t instance;
+
+	setup_client(1, "192.0.2.1");
+	set_targets = 0;
+	require(open_channel(1, false, 0) == OPENED && open_channel(1, true, 0) == OPENED,
+		"open two channels");
+	/* Open.Success carries the target, so no SetTarget follows it */
+	require(!set_targets, "no SetTarget on open");
+	idle = channel_find_ref(1, SV2_FIRST_CHANNEL_ID);
+	busy = channel_find_ref(1, SV2_FIRST_CHANNEL_ID + 1);
+	instance = idle->instance_id;
+	require(sv2_strat_set_instance_diff(instance, 54321) == 54321 && set_targets == 1,
+		"a new difficulty still sends SetTarget");
+	channel_put(idle);
+	close_count = no_channels = 0;
+	expected_client = 1;
+	sv2_strat_close_idle(instance);
+	require(close_count == 1 && closed.channel_id == SV2_FIRST_CHANNEL_ID &&
+		!strcmp(closed.reason_code, "idle"), "CloseChannel sent for the idle channel");
+	require(!channel_find_ref(1, SV2_FIRST_CHANNEL_ID) && HASH_COUNT(sv2_channels) == 1 &&
+		busy->instance_id, "only the idle channel closed");
+	require(!no_channels && sv2_strat_has_channel(1), "a channel is still open");
+	check_indexes();
+	sv2_strat_close_idle(instance);
+	require(close_count == 1, "closing it again does nothing");
+	/* Closing the last leaves the connection to be reaped if it opens no
+	 * more */
+	sv2_strat_close_idle(busy->instance_id);
+	require(close_count == 2 && no_channels == 1 && !sv2_strat_has_channel(1),
+		"last channel closed");
+	channel_put(busy);
+	sv2_strat_close_idle(instance);
+	require(no_channels == 1, "nothing more to close");
+	require(!sv2_strat_has_channel(2), "unknown connection has no channels");
+	sv2_strat_drop_all();
+	require_nothing_used();
+}
+
+static void check_channel_indexes(void)
+{
+	struct sv2_channel *ch[3][4], *held;
+	int64_t instance;
+	unsigned int i, j;
+
+	for (i = 0; i < 3; i++) {
+		setup_client(i + 1, "192.0.2.1");
+		for (j = 0; j < 4; j++) {
+			require(open_channel(i + 1, j & 1, 0) == OPENED, "open channel");
+			ch[i][j] = channel_find_ref(i + 1, SV2_FIRST_CHANNEL_ID + j);
+			require(ch[i][j] != NULL, "find channel");
+			channel_put(ch[i][j]); /* The table still has a ref */
+		}
+	}
+	check_indexes();
+
+	/* Only the instance's own channel gets its difficulty */
+	expected_client = 2;
+	require(sv2_strat_set_instance_diff(ch[1][2]->instance_id, 12345) == 12345,
+		"difficulty applied");
+	for (i = 0; i < 3; i++) {
+		for (j = 0; j < 4; j++)
+			require((ch[i][j]->diff == 12345) == (i == 1 && j == 2),
+				"only the instance's channel changes");
+	}
+
+	/* A cleared instance can't be found, or be confused with another */
+	instance = ch[1][2]->instance_id;
+	sv2_strat_clear_instance(instance);
+	sv2_strat_clear_instance(instance);
+	check_indexes();
+	require(!ch[1][2]->instance_id && sv2_strat_set_instance_diff(instance, 777) == 777 &&
+		ch[1][2]->diff == 12345, "cleared instance isn't found");
+	sessions--; /* The stratifier dropped this one, so it won't be closed */
+
+	/* New work goes to every channel except the one without an instance */
+	npushed = tip_changes = bases_taken = 0;
+	recording = true;
+	sv2_strat_on_work_update(true);
+	recording = false;
+	require(tip_changes == 1 && npushed == 11, "work sent to channels with instances");
+	require(bases_taken == 1 && !bases_held, "one base for the whole broadcast");
+	for (i = 0; i < npushed; i++) {
+		require(pushed[i] > 0 && pushed[i] != instance, "work looked up by live instance");
+		for (j = 0; j < i; j++)
+			require(pushed[j] != pushed[i], "each instance looked up once");
+	}
+	check_indexes();
+
+	/* Without an instance, shares and updates are refused before anything
+	 * is reserved, rather than reaching the stratifier with instance 0 */
+	require(ch[1][1]->instance_id && !ch[1][1]->standard && ch[1][2]->standard,
+		"one extended and one standard channel");
+	sv2_strat_clear_instance(ch[1][1]->instance_id);
+	sessions--;
+	for (i = 1; i <= 2; i++) {
+		struct sv2_submit_shares_extended sub = {0};
+		struct sv2_submit_shares_error serr;
+		uint8_t payload[128], target[32], *frame, *reply, *p;
+		size_t len, flen, rlen;
+
+		sub.base.channel_id = ch[1][i]->channel_id;
+		sub.base.sequence_number = 7;
+		sub.base.job_id = 1;
+		sub.base.version = 0x20000000;
+		sub.extranonce_len = ch[1][i]->extranonce_size;
+		require(sv2_encode_submit_shares_extended(payload, sizeof(payload), &len, &sub),
+			"encode share");
+		/* A standard share is the first 24 bytes of an extended one */
+		require(sv2_build_frame(SV2_CHANNEL_MSG_BIT, ch[1][i]->standard ?
+			SV2_MSG_SUBMIT_SHARES_STANDARD : SV2_MSG_SUBMIT_SHARES_EXTENDED,
+			payload, ch[1][i]->standard ? 24 : len, &frame, &flen), "share frame");
+		reply = sv2_strat_handle_frame(2, frame, flen, &rlen);
+		require(reply && reply[2] == SV2_MSG_SUBMIT_SHARES_ERROR &&
+			sv2_decode_submit_shares_error(reply + 6, rlen - 6, &serr) &&
+			!strcmp(serr.error_code, "invalid-channel-id") &&
+			!queued_share && !sv2_queued_shares && !sv2_queued_share_bytes,
+			"share for a cleared instance refused");
+		free(reply);
+		free(frame);
+
+		memset(target, 0xff, sizeof(target));
+		p = payload;
+		sv2_write_u32(&p, ch[1][i]->channel_id);
+		sv2_write_f32(&p, 1e12);
+		sv2_write_u256(&p, target);
+		require(sv2_build_frame(SV2_CHANNEL_MSG_BIT, SV2_MSG_UPDATE_CHANNEL,
+			payload, p - payload, &frame, &flen), "update frame");
+		reply = sv2_strat_handle_frame(2, frame, flen, &rlen);
+		require(reply && reply[2] == SV2_MSG_UPDATE_CHANNEL_ERROR &&
+			memmem(reply, rlen, "invalid-channel-id", 18),
+			"update for a cleared instance refused");
+		free(reply);
+		free(frame);
+	}
+
+	/* Batches are listed until sent, and only sent once old enough */
+	expected_client = 1;
+	note_share_success(ch[0][0], 1, 1);
+	note_share_success(ch[0][0], 2, 1);
+	note_share_success(ch[0][1], 1, 1);
+	check_indexes();
+	require(sv2_batch_count == 2, "one entry per batch");
+	ch[0][1]->batch_start.tv_sec -= 2;
+	sv2_strat_flush_aged_shares();
+	check_indexes();
+	require(sv2_batch_count == 1 && ch[0][0]->batch_count == 2 && !ch[0][1]->batch_count,
+		"only the old batch is sent");
+
+	/* Closing a channel, one client's group, then a client, leaves the rest */
+	close_channels(1, SV2_FIRST_CHANNEL_ID);
+	check_indexes();
+	require(HASH_COUNT(sv2_channels) == 11 && !sv2_batches, "closed one channel");
+	expected_client = 3;
+	close_channels(3, SV2_EXTENDED_GROUP_ID);
+	check_indexes();
+	require(HASH_COUNT(sv2_channels) == 9, "closed a group");
+	close_channels(99, SV2_FIRST_CHANNEL_ID);
+	require(!sv2_strat_drop_client(99) && HASH_COUNT(sv2_channels) == 9,
+		"unknown client has no effect");
+	expected_client = 2;
+	require(sv2_strat_drop_client(2), "dropped a client");
+	check_indexes();
+	require(HASH_COUNT(sv2_channels) == 5, "only that client's channels were dropped");
+
+	/* A share can finish after its channel is dropped. Its batch must never
+	 * be listed, or flushing could free the channel while it's in use. */
+	expected_client = 1;
+	held = channel_find_ref(1, SV2_FIRST_CHANNEL_ID + 1);
+	note_share_success(held, 3, 1);
+	require(sv2_batches == held, "batch on an open channel");
+	sv2_strat_drop_client(1);
+	check_indexes();
+	require(!sv2_batches && held->batch_count == 1 && held->refs == 1,
+		"dropped channel's batch isn't listed");
+	flush_success_batch(held);
+	note_share_success(held, 4, 1);
+	require(!sv2_batches && held->batch_count == 1, "nor is one started after that");
+	held->batch_start.tv_sec -= 2;
+	sv2_strat_flush_aged_shares();
+	require(held->refs == 1 && held->batch_count == 1, "so it isn't flushed");
+	ack_count = 0;
+	channel_put(held);
+	require(ack_count == 1, "it is sent when the channel is freed");
+
+	expected_client = 3;
+	sv2_strat_drop_all();
+	require_nothing_used();
 }
 
 static void check_open_disconnect(bool extended)
@@ -619,15 +1212,48 @@ static void check_close_group(void)
 	check_connection(1, false);
 	require(count_channels(1, true) == 4 && count_channels(1, false) == 4 &&
 		sessions == 8, "four channels of each kind open");
+	no_channels = 0;
 	send_close(SV2_FIRST_CHANNEL_ID);
 	require(count_channels(1, true) + count_channels(1, false) == 7 && sessions == 7,
 		"single channel close");
 	send_close(SV2_STANDARD_GROUP_ID);
 	require(!count_channels(1, true) && count_channels(1, false) >= 3,
 		"standard group closed, extended untouched");
+	require(!no_channels, "channels still open");
 	send_close(SV2_EXTENDED_GROUP_ID);
 	require(!count_channels(1, false) && !sessions, "extended group closed");
+	require(no_channels == 1, "no channels left");
+	/* A close that closes nothing mustn't renew a connection's time to
+	 * open a channel */
+	send_close(SV2_EXTENDED_GROUP_ID);
+	send_close(SV2_FIRST_CHANNEL_ID);
+	require(no_channels == 1, "empty closes change nothing");
 	sv2_strat_drop_all();
+}
+
+/* A passthrough's SV2 clients count against maxsubclients, however they
+ * would be created, and stop counting once dropped */
+static void check_passthrough_cap(void)
+{
+	const int64_t a = 7ll << 32, b = 8ll << 32;
+	struct sv2_parent *p;
+
+	ckpool.maxsubclients = 2;
+	require(sv2_strat_note_client(a | 1, "192.0.2.1", 0) &&
+		sv2_strat_note_client(a | 2, "192.0.2.1", 0), "two subclients");
+	require(sv2_strat_note_client(a | 2, "192.0.2.1", 0), "one already there is no more");
+	require(!sv2_strat_note_client(a | 3, "192.0.2.1", 0), "a third refused");
+	require(!client_get(a | 3, true) && HASH_COUNT(sv2_clients) == 2,
+		"nor created by a frame");
+	require(sv2_strat_note_client(b | 1, "192.0.2.1", 0) &&
+		sv2_strat_note_client(3, "192.0.2.1", 0), "other passthroughs and direct clients unaffected");
+	sv2_strat_drop_client(a | 1);
+	require(sv2_strat_note_client(a | 3, "192.0.2.1", 0), "room again after a drop");
+	HASH_FIND_I64(sv2_parents, &(int64_t){7}, p);
+	require(p && p->clients == 2, "counted");
+	sv2_strat_drop_all();
+	require(!sv2_parents, "nothing counted once all are dropped");
+	ckpool.maxsubclients = 0;
 }
 
 /* Spec 5.3.1: a pool with no version mask must say so, as standard jobs
@@ -659,6 +1285,26 @@ static void check_fixed_version(void)
 	ckpool.version_mask = saved;
 }
 
+/* SetupConnection only counts once, so its flags can't change under channels */
+static void check_repeat_setup(void)
+{
+	struct sv2_setup_connection sc = { .min_version = 2, .max_version = 2 };
+	struct sv2_client c = {0};
+	uint8_t payload[512], *reply;
+	size_t len, rlen;
+
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &sc), "encode setup");
+	reply = handle_setup(&c, payload, len, &rlen);
+	require(reply && c.setup_ok && !c.flags && reply[2] == SV2_MSG_SETUP_CONNECTION_SUCCESS,
+		"first setup accepted");
+	free(reply);
+	sc.flags = SV2_FLAG_REQUIRES_STANDARD_JOBS;
+	require(sv2_encode_setup_connection(payload, sizeof(payload), &len, &sc), "encode setup");
+	rlen = 0;
+	reply = handle_setup(&c, payload, len, &rlen);
+	require(!reply && !rlen && c.setup_ok && !c.flags, "repeated setup ignored");
+}
+
 int main(void)
 {
 	const int lengths[][2] = {{4, 8}, {2, 2}, {8, 8}, {8, 2}};
@@ -676,6 +1322,10 @@ int main(void)
 	check_job_targets(true);
 	check_custom_validation();
 	check_admission_limits();
+	check_source_limits();
+	check_deferred_opens();
+	check_channel_indexes();
+	check_close_idle();
 	check_open_disconnect(false);
 	check_open_disconnect(true);
 	check_protocol_validation();
@@ -683,7 +1333,9 @@ int main(void)
 	check_worker_identities();
 	check_version_rolling();
 	check_fixed_version();
+	check_repeat_setup();
 	check_close_group();
+	check_passthrough_cap();
 	puts("sv2_groups: all OK");
 	return 0;
 }
@@ -730,8 +1382,7 @@ bool stratifier_sv2_submit_share(int64_t __maybe_unused instance_id, int64_t __m
 bool stratifier_sv2_tip_for_jd(uint32_t __maybe_unused *version_out, uint32_t __maybe_unused *ntime_out,
 			       uint32_t __maybe_unused *nbits_out, uint8_t __maybe_unused prevhash_header[32])
 {
-	require(false, "unexpected stratifier_sv2_tip_for_jd");
-	return 0;
+	return false; /* No tip known, so every update is a tip change */
 }
 
 int sv2_jd_client_count(void)
@@ -742,7 +1393,8 @@ int sv2_jd_client_count(void)
 
 void sv2_jd_on_tip_change(void)
 {
-	require(false, "unexpected sv2_jd_on_tip_change");
+	require(!sv2_lock_held(), "tip change without sv2_lock");
+	tip_changes++;
 }
 
 bool sv2_jd_rebuild_solved_block(const uint8_t __maybe_unused *token, uint8_t __maybe_unused token_len,
@@ -785,11 +1437,26 @@ bool sv2_jd_custom_matches(const struct sv2_set_custom_mining_job __maybe_unused
 	return custom_test;
 }
 
+/* jd_lock is taken in these, so sv2_lock must never be held calling them */
+static bool sv2_lock_held(void)
+{
+	ensure_lock();
+	if (pthread_mutex_trylock(&sv2_lock.mutex))
+		return true;
+	pthread_mutex_unlock(&sv2_lock.mutex);
+	return false;
+}
+
 bool sv2_jd_pin_token(const uint8_t __maybe_unused *token, uint8_t __maybe_unused len)
 {
+	require(!sv2_lock_held(), "token pinned without sv2_lock");
+	if (custom_test)
+		token_pins++;
 	return custom_test;
 }
 
 void sv2_jd_unpin_token(const uint8_t __maybe_unused *token, uint8_t __maybe_unused len)
 {
+	require(!sv2_lock_held(), "token unpinned without sv2_lock");
+	token_unpins++;
 }

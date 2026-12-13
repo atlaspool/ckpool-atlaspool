@@ -18,6 +18,7 @@
 #include "connector.h"
 #include "stratifier.h"
 #include "uthash.h"
+#include "utlist.h"
 #include "sv2_cb.h"
 #include "sv2_codec.h"
 #include "sv2_jd.h"
@@ -34,15 +35,33 @@
 #define SV2_FIRST_CHANNEL_ID	2
 /* Post-handshake admission limits, independent of socket send queues. */
 #define SV2_MAX_CHANNELS_CLIENT	256
-#define SV2_MAX_CHANNELS_GLOBAL	4096
+#define SV2_MAX_CHANNELS_GLOBAL	4096	/* Default for sv2_max_channels */
+/* Channel opens waiting for bitcoind to validate an address. A source can have
+ * as many as a connection can have channels, so a proxy can open all of its
+ * channels at once. */
+#define SV2_MAX_DEFERRED_SOURCE	SV2_MAX_CHANNELS_CLIENT
+#define SV2_MAX_DEFERRED_GLOBAL	4096
+/* More than the largest open message, whose identity is at most 255 bytes */
+#define SV2_MAX_OPEN_PAYLOAD	512
 #define SV2_MAX_SHARES_CLIENT	256
 #define SV2_MAX_SHARES_GLOBAL	8192
 #define SV2_MAX_SHARE_BYTES_CLIENT (4u << 20)
 #define SV2_MAX_SHARE_BYTES_GLOBAL (64u << 20)
 
+/* What one source address, see address_source(), is using across all of its
+ * connections. Only exists while it is using something. */
+struct sv2_source {
+	UT_hash_handle hh;
+	char addr[INET6_ADDRSTRLEN];
+	unsigned int channels;
+	unsigned int deferred;
+};
+
 struct sv2_client {
 	UT_hash_handle hh;
 	int64_t client_id;
+	unsigned int channels; /* Open and being opened */
+	struct sv2_channel *open_channels; /* Only those that are open */
 	unsigned int queued_shares;
 	size_t queued_share_bytes;
 	bool setup_ok;
@@ -72,7 +91,11 @@ enum sv2_work_src {
 
 /* Snapshot of an accepted custom job for share reconstruction */
 struct sv2_custom_job {
-	unsigned int refs; /* group slots share immutable material under sv2_lock */
+	/* Group slots and queued shares share this immutable material. Changed
+	 * atomically so the last reference can be dropped without sv2_lock, as
+	 * freeing unpins the token, which takes jd_lock. */
+	unsigned int refs;
+	struct sv2_custom_job *dead_next;	/* Freed after unlocking */
 	bool token_pinned;
 	uint32_t job_id;
 	uint32_t version;
@@ -114,7 +137,7 @@ struct sv2_share_job {
 	uint8_t extranonce_len;
 	uint8_t en1[16];
 	uint8_t en1_len;
-	struct sv2_custom_job *custom;	/* owned deep copy if is_custom */
+	struct sv2_custom_job *custom;	/* a reference to the shared job if is_custom */
 };
 
 struct sv2_job_slot {
@@ -141,9 +164,13 @@ struct sv2_chan_key {
 
 struct sv2_channel {
 	UT_hash_handle hh;
+	UT_hash_handle inst_hh;		/* sv2_instances, while instance_id is set */
+	struct sv2_channel *client_prev, *client_next;	/* Client's open_channels */
+	struct sv2_channel *batch_prev, *batch_next;	/* sv2_batches, or NULL */
 	struct sv2_chan_key key;	/* HASH key (memset padding when set) */
 	int64_t client_id;
 	uint32_t channel_id;
+	struct sv2_source *source;	/* charged for this, NULL once unhashed */
 	int64_t instance_id;	/* stratum_instance for accounting */
 	bool standard;
 	char user_identity[SV2_MAX_STR_LEN + 1];
@@ -176,7 +203,29 @@ struct sv2_channel {
 static unsigned int sv2_queued_shares;
 static size_t sv2_queued_share_bytes;
 static struct sv2_client *sv2_clients;
+
+/* How many clients each passthrough carries, as SV2 clients of passthroughs
+ * are counted against maxsubclients like their SV1 ones */
+struct sv2_parent {
+	UT_hash_handle hh;
+	int64_t parent_id;
+	unsigned int clients;
+};
+static struct sv2_parent *sv2_parents;
+static struct sv2_source *sv2_sources;
+/* Channels open and being opened, and opens waiting on bitcoind */
+static unsigned int sv2_channel_slots;
+static unsigned int sv2_deferred_opens;
+/* Every open channel is in sv2_channels and its client's open_channels, and
+ * also in sv2_instances by instance_id if it has one. Use these instead of
+ * looking through every channel for the ones wanted, as that holds sv2_lock
+ * for longer the more channels there are. Only channel_hash_locked() and
+ * channel_unhash_locked() add and remove channels, keeping them consistent. */
 static struct sv2_channel *sv2_channels;
+static struct sv2_channel *sv2_instances;
+/* Open channels with a success batch waiting to be sent */
+static struct sv2_channel *sv2_batches;
+static unsigned int sv2_batch_count;
 static mutex_t sv2_lock;
 static pthread_once_t sv2_lock_once = PTHREAD_ONCE_INIT;
 
@@ -193,7 +242,7 @@ static void ensure_lock(void)
 static void flush_success_batch(struct sv2_channel *ch);
 static void note_share_success(struct sv2_channel *ch, uint32_t sequence_number,
 			       uint64_t share_diff);
-static void channel_clear_custom_locked(struct sv2_channel *ch);
+static void channel_release_custom(struct sv2_channel *ch);
 
 static void chan_key_init(struct sv2_chan_key *k, int64_t client_id,
 			  uint32_t channel_id)
@@ -220,7 +269,6 @@ static struct sv2_channel *channel_unref_locked(struct sv2_channel *ch)
 		return NULL;
 	if (--ch->refs > 0)
 		return NULL;
-	channel_clear_custom_locked(ch);
 	return ch;
 }
 
@@ -230,6 +278,8 @@ static void channel_finish_free(struct sv2_channel *ch)
 	if (!ch)
 		return;
 	flush_success_batch(ch);
+	/* Nothing else can reach it now, so its jobs can go without sv2_lock */
+	channel_release_custom(ch);
 	mutex_destroy(&ch->publish_lock);
 	dealloc(ch);
 }
@@ -264,22 +314,51 @@ static void channel_put(struct sv2_channel *ch)
 		channel_finish_free(dead);
 }
 
-static void free_custom_job(struct sv2_custom_job *cj)
+static void destroy_custom_job(struct sv2_custom_job *cj)
 {
-	if (!cj || --cj->refs)
-		return;
 	if (cj->token_pinned)
 		sv2_jd_unpin_token(cj->token, cj->token_len);
 	dealloc(cj->coinbase_tx_outputs);
 	dealloc(cj);
 }
 
+/* Drop a reference. Never call with sv2_lock held, as the last one unpins the
+ * token under jd_lock: use custom_job_drop_locked() instead. */
+static void free_custom_job(struct sv2_custom_job *cj)
+{
+	if (cj && !__atomic_sub_fetch(&cj->refs, 1, __ATOMIC_ACQ_REL))
+		destroy_custom_job(cj);
+}
+
+/* Caller holds sv2_lock. Drop a reference, and if it was the last, add the job
+ * to *dead for free_dead_custom_jobs() to free once sv2_lock is released. */
+static void custom_job_drop_locked(struct sv2_custom_job *cj, struct sv2_custom_job **dead)
+{
+	if (cj && !__atomic_sub_fetch(&cj->refs, 1, __ATOMIC_ACQ_REL)) {
+		cj->dead_next = *dead;
+		*dead = cj;
+	}
+}
+
+/* Call without sv2_lock, after collecting jobs with custom_job_drop_locked() */
+static void free_dead_custom_jobs(struct sv2_custom_job *dead)
+{
+	struct sv2_custom_job *next;
+
+	for (; dead; dead = next) {
+		next = dead->dead_next;
+		destroy_custom_job(dead);
+	}
+}
+
 /* Record job_id → workbase_id (call with sv2_lock held).
- * For custom jobs, takes ownership of custom_job (may be NULL for pool jobs). */
+ * For custom jobs, takes ownership of custom_job (may be NULL for pool jobs).
+ * Any custom job it releases is added to *dead. */
 static void channel_note_job_locked(struct sv2_channel *ch, uint32_t job_id,
 				    int64_t workbase_id, bool custom,
 				    struct sv2_custom_job *custom_job,
-				    uint32_t version, bool version_rolling)
+				    uint32_t version, bool version_rolling,
+				    struct sv2_custom_job **dead)
 {
 	struct sv2_job_slot *slot;
 
@@ -290,7 +369,7 @@ static void channel_note_job_locked(struct sv2_channel *ch, uint32_t job_id,
 	if (slot->custom_job) {
 		if (ch->custom == slot->custom_job)
 			ch->custom = NULL;
-		free_custom_job(slot->custom_job);
+		custom_job_drop_locked(slot->custom_job, dead);
 		slot->custom_job = NULL;
 	}
 	slot->job_id = job_id;
@@ -304,7 +383,7 @@ static void channel_note_job_locked(struct sv2_channel *ch, uint32_t job_id,
 	if (custom && custom_job)
 		ch->custom = custom_job;
 	if (!custom)
-		free_custom_job(custom_job);
+		custom_job_drop_locked(custom_job, dead);
 	ch->job_ring_pos = (ch->job_ring_pos + 1) % SV2_JOB_RING;
 }
 
@@ -356,8 +435,10 @@ static bool sv2_submit_version_ok(uint32_t submitted, uint32_t job_version,
 	return ((submitted ^ job_version) & ~SV2_BIP323_VERSION_MASK) == 0;
 }
 
-/* Drop all custom jobs (tip change). Pool-template slots stay. */
-static void channel_clear_custom_locked(struct sv2_channel *ch)
+/* Drop all custom jobs (tip change), adding any released to *dead.
+ * Pool-template slots stay. */
+static void channel_clear_custom_locked(struct sv2_channel *ch,
+					struct sv2_custom_job **dead)
 {
 	int i;
 
@@ -365,11 +446,24 @@ static void channel_clear_custom_locked(struct sv2_channel *ch)
 	ch->work_src = SV2_WORK_POOL;
 	for (i = 0; i < SV2_JOB_RING; i++) {
 		if (ch->jobs[i].custom_job) {
-			free_custom_job(ch->jobs[i].custom_job);
+			custom_job_drop_locked(ch->jobs[i].custom_job, dead);
 			ch->jobs[i].custom_job = NULL;
 		}
 		if (ch->jobs[i].used && ch->jobs[i].custom)
 			ch->jobs[i].used = false;
+	}
+}
+
+/* Release the custom jobs of a channel nothing else can reach, without
+ * sv2_lock. */
+static void channel_release_custom(struct sv2_channel *ch)
+{
+	int i;
+
+	ch->custom = NULL;
+	for (i = 0; i < SV2_JOB_RING; i++) {
+		free_custom_job(ch->jobs[i].custom_job);
+		ch->jobs[i].custom_job = NULL;
 	}
 }
 
@@ -387,6 +481,42 @@ static void client_unref_locked(struct sv2_client *c)
  * Look up or create a client and take a ref for use outside sv2_lock.
  * Caller must client_put() when done.
  */
+/* Caller holds sv2_lock. Count a new client against its passthrough, if it
+ * has one, unless that already carries as many as it may. */
+static bool parent_add_locked(int64_t client_id)
+{
+	int64_t parent_id = client_id >> 32;
+	struct sv2_parent *p;
+
+	if (!parent_id)
+		return true;
+	HASH_FIND_I64(sv2_parents, &parent_id, p);
+	if (p && ckpool.maxsubclients && p->clients >= (unsigned int)ckpool.maxsubclients)
+		return false;
+	if (!p) {
+		p = ckzalloc(sizeof(*p));
+		p->parent_id = parent_id;
+		HASH_ADD_I64(sv2_parents, parent_id, p);
+	}
+	p->clients++;
+	return true;
+}
+
+/* Caller holds sv2_lock, and is unhashing client_id */
+static void parent_del_locked(int64_t client_id)
+{
+	int64_t parent_id = client_id >> 32;
+	struct sv2_parent *p;
+
+	if (!parent_id)
+		return;
+	HASH_FIND_I64(sv2_parents, &parent_id, p);
+	if (p && !--p->clients) {
+		HASH_DEL(sv2_parents, p);
+		dealloc(p);
+	}
+}
+
 static struct sv2_client *client_get(int64_t client_id, bool create)
 {
 	struct sv2_client *c;
@@ -394,7 +524,7 @@ static struct sv2_client *client_get(int64_t client_id, bool create)
 	ensure_lock();
 	mutex_lock(&sv2_lock);
 	HASH_FIND_I64(sv2_clients, &client_id, c);
-	if (!c && create) {
+	if (!c && create && parent_add_locked(client_id)) {
 		c = ckzalloc(sizeof(*c));
 		c->client_id = client_id;
 		c->next_channel_id = SV2_FIRST_CHANNEL_ID;
@@ -417,26 +547,152 @@ static void client_put(struct sv2_client *c)
 	mutex_unlock(&sv2_lock);
 }
 
-/* Zero marks exhaustion: never wrap into group IDs or reuse channel IDs. */
-static uint32_t alloc_channel_id(struct sv2_client *c)
+static unsigned int max_channels(void)
 {
-	struct sv2_channel *ch, *tmp;
-	unsigned int count = 0;
+	return ckpool.sv2_max_channels > 0 ? ckpool.sv2_max_channels : SV2_MAX_CHANNELS_GLOBAL;
+}
+
+/* Without this, a handful of connections from one source could use every
+ * channel. There's deliberately no limit per account as nothing proves who an
+ * account belongs to, so anyone could use up someone else's. By default, at
+ * least one connection can have all of its channels. */
+static unsigned int max_source_channels(void)
+{
+	unsigned int share = max_channels() / 8;
+
+	if (ckpool.sv2_max_source_channels > 0)
+		return ckpool.sv2_max_source_channels;
+	return share > SV2_MAX_CHANNELS_CLIENT ? share : SV2_MAX_CHANNELS_CLIENT;
+}
+
+/* Caller holds sv2_lock. Follow with source_put_locked() once anything taken
+ * from it has been given back, or if nothing was taken. */
+static struct sv2_source *source_get_locked(const struct sv2_client *c)
+{
+	char addr[INET6_ADDRSTRLEN];
+	struct sv2_source *source;
+
+	address_source(addr, c->address);
+	HASH_FIND_STR(sv2_sources, addr, source);
+	if (!source) {
+		source = ckzalloc(sizeof(*source));
+		snprintf(source->addr, sizeof(source->addr), "%s", addr);
+		HASH_ADD_STR(sv2_sources, addr, source);
+	}
+	return source;
+}
+
+/* Caller holds sv2_lock. Forget a source that is no longer using anything. */
+static void source_put_locked(struct sv2_source *source)
+{
+	if (source->channels || source->deferred)
+		return;
+	HASH_DEL(sv2_sources, source);
+	dealloc(source);
+}
+
+/*
+ * Reserve a channel and return its ID. This has to happen before opening its
+ * session, which can take a long time, or opens in progress at the same time
+ * could exceed the limits between them. The reservation belongs to the channel
+ * once it is hashed, until then undo it with release_channel().
+ * Zero marks exhaustion: never wrap into group IDs or reuse channel IDs.
+ */
+static uint32_t reserve_channel(struct sv2_client *c, struct sv2_source **sourcep)
+{
+	struct sv2_source *source;
+	const char *limit = NULL;
 	uint32_t id = 0;
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->client_id == c->client_id)
-			count++;
+	source = source_get_locked(c);
+	if (c->channels >= SV2_MAX_CHANNELS_CLIENT)
+		limit = "connection";
+	else if (source->channels >= max_source_channels())
+		limit = "source";
+	else if (sv2_channel_slots >= max_channels())
+		limit = "pool";
+	else if ((id = c->next_channel_id)) {
+		c->next_channel_id++;
+		c->channels++;
+		source->channels++;
+		sv2_channel_slots++;
+		*sourcep = source;
 	}
-	if (count < SV2_MAX_CHANNELS_CLIENT && HASH_COUNT(sv2_channels) < SV2_MAX_CHANNELS_GLOBAL) {
-		id = c->next_channel_id;
-		if (id)
-			c->next_channel_id++;
-	}
+	source_put_locked(source);
 	mutex_unlock(&sv2_lock);
+
+	if (unlikely(limit)) {
+		LOGINFO("SV2 client %"PRId64" %s refused a channel by the %s limit",
+			c->client_id, c->address, limit);
+	}
 	return id;
+}
+
+/* Caller holds sv2_lock */
+static void release_channel_locked(struct sv2_client *c, struct sv2_source *source)
+{
+	c->channels--;
+	sv2_channel_slots--;
+	source->channels--;
+	source_put_locked(source);
+}
+
+static void release_channel(struct sv2_client *c, struct sv2_source *source)
+{
+	mutex_lock(&sv2_lock);
+	release_channel_locked(c, source);
+	mutex_unlock(&sv2_lock);
+}
+
+/*
+ * Caller holds sv2_lock. A channel that is no longer open must not be in
+ * sv2_batches: something else may still be using it, but flushing takes a ref
+ * on those it finds, and the last one could already have been dropped.
+ */
+static void batch_add_locked(struct sv2_channel *ch)
+{
+	if (ch->batch_prev || !ch->source)
+		return;
+	DL_APPEND2(sv2_batches, ch, batch_prev, batch_next);
+	sv2_batch_count++;
+}
+
+static void batch_del_locked(struct sv2_channel *ch)
+{
+	/* The list is circular backwards so this is always set while in it */
+	if (!ch->batch_prev)
+		return;
+	DL_DELETE2(sv2_batches, ch, batch_prev, batch_next);
+	ch->batch_prev = ch->batch_next = NULL;
+	sv2_batch_count--;
+}
+
+/* Caller holds sv2_lock, has checked c is still connected, and gives the
+ * table a ref. The channel takes over the reservation made for it. */
+static void channel_hash_locked(struct sv2_client *c, struct sv2_channel *ch)
+{
+	HASH_ADD(hh, sv2_channels, key, sizeof(ch->key), ch);
+	HASH_ADD(inst_hh, sv2_instances, instance_id, sizeof(ch->instance_id), ch);
+	DL_APPEND2(c->open_channels, ch, client_prev, client_next);
+}
+
+/* Caller holds sv2_lock and still has to drop the table's ref. Channels are
+ * only ever hashed while their client is, so this has to be done before
+ * unhashing the client. */
+static void channel_unhash_locked(struct sv2_channel *ch)
+{
+	struct sv2_client *c;
+
+	HASH_DEL(sv2_channels, ch);
+	if (ch->instance_id)
+		HASH_DELETE(inst_hh, sv2_instances, ch);
+	HASH_FIND_I64(sv2_clients, &ch->client_id, c);
+	DL_DELETE2(c->open_channels, ch, client_prev, client_next);
+	batch_del_locked(ch);
+	release_channel_locked(c, ch->source);
+	ch->source = NULL;
 }
 
 bool sv2_strat_drop_client(int64_t client_id)
@@ -451,30 +707,31 @@ bool sv2_strat_drop_client(int64_t client_id)
 	ensure_lock();
 	mutex_lock(&sv2_lock);
 	HASH_FIND_I64(sv2_clients, &client_id, c);
-	if (c) {
-		/* Unhash and drop the table ref; handlers may still hold refs. */
-		HASH_DEL(sv2_clients, c);
-		client_unref_locked(c);
+	if (!c) {
+		mutex_unlock(&sv2_lock);
+		return false;
 	}
 	/*
-	 * Two-phase free: under lock only HASH_DEL + unref. Last-ref channels
-	 * are collected and freed after unlock so unref never unlocks mid-ITER.
+	 * Two-phase free: under lock only unhash + unref. Last-ref channels
+	 * are collected and freed after unlock so unref never unlocks mid-loop.
 	 */
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->client_id == client_id) {
-			if (ch->instance_id) {
-				iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
-				iids[niids++] = ch->instance_id;
-			}
-			HASH_DEL(sv2_channels, ch);
-			dead = channel_unref_locked(ch);
-			if (dead) {
-				to_free = ckrealloc(to_free,
-						    (nfree + 1) * sizeof(*to_free));
-				to_free[nfree++] = dead;
-			}
+	DL_FOREACH_SAFE2(c->open_channels, ch, tmp, client_next) {
+		if (ch->instance_id) {
+			iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
+			iids[niids++] = ch->instance_id;
+		}
+		channel_unhash_locked(ch);
+		dead = channel_unref_locked(ch);
+		if (dead) {
+			to_free = ckrealloc(to_free,
+					    (nfree + 1) * sizeof(*to_free));
+			to_free[nfree++] = dead;
 		}
 	}
+	/* Drop the table ref; handlers may still hold refs. */
+	HASH_DEL(sv2_clients, c);
+	parent_del_locked(client_id);
+	client_unref_locked(c);
 	mutex_unlock(&sv2_lock);
 	for (i = 0; i < nfree; i++)
 		channel_finish_free(to_free[i]);
@@ -482,7 +739,7 @@ bool sv2_strat_drop_client(int64_t client_id)
 	for (i = 0; i < niids; i++)
 		stratifier_sv2_close_session(iids[i]);
 	dealloc(iids);
-	return c || niids;
+	return true;
 }
 
 /* Drop every SV2 client carried by passthrough parent_id, whose subclient
@@ -527,7 +784,7 @@ void sv2_strat_drop_all(void)
 			iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
 			iids[niids++] = ch->instance_id;
 		}
-		HASH_DEL(sv2_channels, ch);
+		channel_unhash_locked(ch);
 		dead = channel_unref_locked(ch);
 		if (dead) {
 			to_free = ckrealloc(to_free, (nfree + 1) * sizeof(*to_free));
@@ -536,6 +793,7 @@ void sv2_strat_drop_all(void)
 	}
 	HASH_ITER(hh, sv2_clients, c, ctmp) {
 		HASH_DEL(sv2_clients, c);
+		parent_del_locked(c->client_id);
 		client_unref_locked(c);
 	}
 	mutex_unlock(&sv2_lock);
@@ -599,6 +857,7 @@ static void flush_success_batch(struct sv2_channel *ch)
 	ch->batch_last_seq = 0;
 	ch->batch_shares_sum = 0;
 	memset(&ch->batch_start, 0, sizeof(ch->batch_start));
+	batch_del_locked(ch);
 	mutex_unlock(&sv2_lock);
 
 	memset(&ok, 0, sizeof(ok));
@@ -624,8 +883,10 @@ static void note_share_success(struct sv2_channel *ch, uint32_t sequence_number,
 	tv_time(&now);
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	if (!ch->batch_count)
+	if (!ch->batch_count) {
 		copy_tv(&ch->batch_start, &now);
+		batch_add_locked(ch);
+	}
 	ch->batch_count++;
 	/* Most recently accepted submission in this batch, including wraparound. */
 	ch->batch_last_seq = sequence_number;
@@ -641,18 +902,18 @@ static void note_share_success(struct sv2_channel *ch, uint32_t sequence_number,
 /* Called on the connector's one-second tick, independent of new shares/jobs. */
 void sv2_strat_flush_aged_shares(void)
 {
-	struct sv2_channel *ch, *tmp, **list = NULL;
+	struct sv2_channel *ch, **list = NULL;
 	unsigned int n = 0, i;
 	tv_t now;
 
 	tv_time(&now);
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (!ch->batch_count || tvdiff(&now, &ch->batch_start) < SV2_SUCCESS_BATCH_SECS)
+	DL_FOREACH2(sv2_batches, ch, batch_next) {
+		if (tvdiff(&now, &ch->batch_start) < SV2_SUCCESS_BATCH_SECS)
 			continue;
 		if (!list)
-			list = ckalloc(HASH_COUNT(sv2_channels) * sizeof(*list));
+			list = ckalloc(sv2_batch_count * sizeof(*list));
 		ch->refs++;
 		list[n++] = ch;
 	}
@@ -817,10 +1078,17 @@ static void assign_enonce1(struct sv2_channel *ch, int64_t client_id, uint32_t c
 	}
 }
 
-static void push_pool_job_standard(struct sv2_channel *ch, bool future_first)
+/* The caller reads instance_id under sv2_lock, since sv2_strat_clear_instance()
+ * can zero ch->instance_id at any time. */
+/* base and wbref are from stratifier_sv2_get_base() when sending work to many
+ * channels, or NULL to take a snapshot of the current work just for this one */
+static void push_pool_job_standard(struct sv2_channel *ch, const int64_t instance_id,
+				   bool future_first, const struct sv2_work_snap *base,
+				   void *wbref)
 {
 	struct sv2_new_mining_job job;
 	struct sv2_set_new_prev_hash ph;
+	struct sv2_custom_job *dead = NULL;
 	uint8_t pbuf[256];
 	size_t plen = 0;
 	uint32_t job_id, version, ntime, nbits;
@@ -828,8 +1096,21 @@ static void push_pool_job_standard(struct sv2_channel *ch, bool future_first)
 
 	memset(&job, 0, sizeof(job));
 	memset(&ph, 0, sizeof(ph));
-	if (!stratifier_sv2_merkle_root(ch->instance_id, job.merkle_root, &wb_id,
-					&version, &ntime, &nbits, ph.prev_hash)) {
+	if (base) {
+		struct sv2_work_snap snap = *base;
+
+		if (!stratifier_sv2_user_work(wbref, instance_id, &snap, job.merkle_root)) {
+			LOGINFO("SV2 no work for ch %u client %"PRId64, ch->channel_id,
+				ch->client_id);
+			return;
+		}
+		wb_id = snap.wb_id;
+		version = snap.version;
+		ntime = snap.ntime;
+		nbits = snap.nbits;
+		memcpy(ph.prev_hash, snap.prevhash, 32);
+	} else if (!stratifier_sv2_merkle_root(instance_id, job.merkle_root, &wb_id,
+					       &version, &ntime, &nbits, ph.prev_hash)) {
 		LOGINFO("SV2 no work for ch %u client %"PRId64, ch->channel_id, ch->client_id);
 		return;
 	}
@@ -841,8 +1122,9 @@ static void push_pool_job_standard(struct sv2_channel *ch, bool future_first)
 		job_id = ++ch->job_seq;
 	/* NewMiningJob: BIP320 bits may be rolled (mask is pool policy). */
 	channel_note_job_locked(ch, job_id, wb_id, false, NULL, version,
-				ckpool.version_mask != 0);
+				ckpool.version_mask != 0, &dead);
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 
 	job.channel_id = ch->channel_id;
 	job.job_id = job_id;
@@ -869,18 +1151,27 @@ static void push_pool_job_standard(struct sv2_channel *ch, bool future_first)
 }
 
 /* Extended: NewExtendedMiningJob carries coinbase prefix/suffix + merkle path */
-static void push_pool_job_extended(struct sv2_channel *ch, bool future_first)
+static void push_pool_job_extended(struct sv2_channel *ch, const int64_t instance_id,
+				   bool future_first, const struct sv2_work_snap *base,
+				   void *wbref)
 {
 	struct sv2_work_snap snap;
 	struct sv2_new_extended_mining_job ej;
 	struct sv2_set_new_prev_hash ph;
+	struct sv2_custom_job *dead = NULL;
 	uint8_t *pbuf = NULL;
 	size_t plen = 0, bufsz;
 	uint32_t job_id;
 	bool rolling;
+	bool ok;
 	int i;
 
-	if (!stratifier_sv2_snapshot_work(&snap, ch->instance_id)) {
+	if (base) {
+		snap = *base;
+		ok = stratifier_sv2_user_work(wbref, instance_id, &snap, NULL);
+	} else
+		ok = stratifier_sv2_snapshot_work(&snap, instance_id);
+	if (!ok) {
 		LOGINFO("SV2 no work for extended ch %u client %"PRId64,
 			ch->channel_id, ch->client_id);
 		return;
@@ -894,8 +1185,9 @@ static void push_pool_job_extended(struct sv2_channel *ch, bool future_first)
 	if (!job_id)
 		job_id = ++ch->job_seq;
 	channel_note_job_locked(ch, job_id, snap.wb_id, false, NULL,
-				snap.version, rolling);
+				snap.version, rolling, &dead);
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 
 	memset(&ej, 0, sizeof(ej));
 	ej.channel_id = ch->channel_id;
@@ -949,16 +1241,17 @@ static void push_pool_job_extended(struct sv2_channel *ch, bool future_first)
 		 job_id, snap.wb_id, ch->client_id, ch->channel_id, future_first);
 }
 
-static void push_pool_job(struct sv2_channel *ch, bool future_first)
+static void push_pool_job(struct sv2_channel *ch, const int64_t instance_id,
+			  bool future_first, const struct sv2_work_snap *base, void *wbref)
 {
 	mutex_lock(&ch->publish_lock);
 	/* New job invalidates old work; flush any pending success batch first
 	 * so sequence numbers stay meaningful to the client. */
 	flush_success_batch(ch);
 	if (ch->standard)
-		push_pool_job_standard(ch, future_first);
+		push_pool_job_standard(ch, instance_id, future_first, base, wbref);
 	else
-		push_pool_job_extended(ch, future_first);
+		push_pool_job_extended(ch, instance_id, future_first, base, wbref);
 	mutex_unlock(&ch->publish_lock);
 }
 
@@ -1015,6 +1308,15 @@ static uint8_t *handle_setup(struct sv2_client *c, const uint8_t *payload,
 	uint8_t pbuf[64];
 	size_t plen = 0;
 
+	/* SetupConnection MUST be the first message (spec §3.6.1), so ignore any
+	 * repeat. Keeping setup_ok and flags fixed once set means a client
+	 * can't change them under its open channels, and lets queued opens and
+	 * the work broadcast read them without racing this. */
+	if (c->setup_ok) {
+		LOGINFO("SV2 client %"PRId64" ignoring repeated SetupConnection",
+			c->client_id);
+		return NULL;
+	}
 	if (!sv2_decode_setup_connection(payload, len, &sc))
 		return NULL;
 	if (sc.protocol != SV2_PROTOCOL_MINING) {
@@ -1058,8 +1360,11 @@ static uint8_t *handle_setup(struct sv2_client *c, const uint8_t *payload,
 		}
 	}
 
+	/* Read by other threads under sv2_lock */
+	mutex_lock(&sv2_lock);
 	c->setup_ok = true;
 	c->flags = sc.flags;
+	mutex_unlock(&sv2_lock);
 	memset(&ok, 0, sizeof(ok));
 	ok.used_version = 2;
 	/* §5.3.1: NewMiningJob always permits rolling the BIP323 bits unless
@@ -1096,6 +1401,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	size_t plen = 0;
 	uint32_t ch_id;
 	double diff, floor, open_diff;
+	struct sv2_source *source;
 	int64_t instance_id = 0;
 
 	if (!c->setup_ok)
@@ -1121,7 +1427,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 
 	floor = server_diff_floor(c->server);
 	choose_channel_diff(o.nominal_hash_rate, o.max_target, floor, &diff);
-	ch_id = alloc_channel_id(c);
+	ch_id = reserve_channel(c, &source);
 	if (!ch_id) {
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
@@ -1134,6 +1440,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	ch = ckzalloc(sizeof(*ch));
 	ch->client_id = c->client_id;
 	ch->channel_id = ch_id;
+	ch->source = source;
 	ch->min_diff = floor;
 	ch->standard = true;
 	ch->diff = diff;
@@ -1147,6 +1454,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	if (!stratifier_sv2_open_session(c->client_id, ch_id, o.user_identity,
 					 c->address, c->server, ch->enonce1,
 					 ch->enonce1_len, diff, &instance_id)) {
+		release_channel(c, source);
 		dealloc(ch);
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
@@ -1166,6 +1474,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	ensure_lock();
 	mutex_lock(&sv2_lock);
 	if (!client_live_locked(c)) {
+		release_channel_locked(c, source);
 		mutex_unlock(&sv2_lock);
 		stratifier_sv2_close_session(instance_id);
 		mutex_destroy(&ch->publish_lock);
@@ -1173,7 +1482,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 		return NULL;
 	}
 	ch->refs = 2;
-	HASH_ADD(hh, sv2_channels, key, sizeof(ch->key), ch);
+	channel_hash_locked(c, ch);
 	memset(&ok, 0, sizeof(ok));
 	ok.request_id = o.request_id;
 	ok.channel_id = ch_id;
@@ -1190,9 +1499,12 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 
 		ensure_lock();
 		mutex_lock(&sv2_lock);
-		HASH_DEL(sv2_channels, ch);
-		/* Drop table + handler pins; free after unlock. */
-		(void)channel_unref_locked(ch);
+		/* Drop table + handler pins; free after unlock. The client
+		 * may have left and dropped the table's already. */
+		if (ch->source) {
+			channel_unhash_locked(ch);
+			(void)channel_unref_locked(ch);
+		}
 		dead = channel_unref_locked(ch);
 		mutex_unlock(&sv2_lock);
 		if (dead)
@@ -1218,13 +1530,13 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	 * (e.g. official tProxy ChannelNotFound on early SetTarget).
 	 *
 	 * Spec §5.3.15: NewMiningJob MUST be the first message after the
-	 * channel has been successfully opened (Open.Success already carries
-	 * the initial target). Order: Success → future job + SNPH → SetTarget.
+	 * channel has been successfully opened. Order: Success → future job +
+	 * SNPH. No SetTarget: Open.Success already carries the initial target,
+	 * and any later change of difficulty sends its own.
 	 */
 	queue_frame(c->client_id, SV2_MSG_OPEN_STANDARD_MINING_CHANNEL_SUCCESS,
 		    false, pbuf, plen);
-	push_pool_job(ch, true);
-	push_set_target(ch);
+	push_pool_job(ch, instance_id, true, NULL, NULL);
 	channel_put(ch); /* drop open-handler pin; table pin remains */
 	*replylen = 0;
 	return NULL;
@@ -1444,20 +1756,25 @@ static uint8_t *handle_submit_standard(struct sv2_client *c, const uint8_t *payl
 		return NULL;
 
 	ch = channel_find_ref(c->client_id, sub.channel_id);
-	if (!ch || !ch->standard || !ch->instance_id) {
+	if (!ch || !ch->standard) {
 		channel_put(ch);
 		return submit_error_reply(sub.channel_id, sub.sequence_number,
 					  "invalid-channel-id", replylen);
 	}
 
+	/* Read under sv2_lock, as sv2_strat_clear_instance() can zero it */
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	ok_job = channel_lookup_job_locked(ch, sub.job_id, &workbase_id, NULL, NULL,
-					   &job_version, &version_rolling, &ch_diff);
 	instance_id = ch->instance_id;
+	if (instance_id)
+		ok_job = channel_lookup_job_locked(ch, sub.job_id, &workbase_id, NULL, NULL,
+						   &job_version, &version_rolling, &ch_diff);
 	mutex_unlock(&sv2_lock);
 	channel_put(ch);
 
+	if (!instance_id)
+		return submit_error_reply(sub.channel_id, sub.sequence_number,
+					  "invalid-channel-id", replylen);
 	if (!ok_job)
 		return submit_error_reply(sub.channel_id, sub.sequence_number,
 					  "invalid-job-id", replylen);
@@ -1501,6 +1818,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	size_t plen = 0;
 	uint32_t ch_id;
 	double diff, floor, open_diff;
+	struct sv2_source *source;
 	int64_t instance_id = 0;
 	uint16_t en2;
 
@@ -1553,7 +1871,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	}
 	/* Give full pool enonce2 space when client min is smaller (more headroom). */
 
-	ch_id = alloc_channel_id(c);
+	ch_id = reserve_channel(c, &source);
 	if (!ch_id) {
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
@@ -1566,6 +1884,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	ch = ckzalloc(sizeof(*ch));
 	ch->client_id = c->client_id;
 	ch->channel_id = ch_id;
+	ch->source = source;
 	ch->min_diff = floor;
 	ch->standard = false;
 	ch->diff = diff;
@@ -1579,6 +1898,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	if (!stratifier_sv2_open_session(c->client_id, ch_id, o.user_identity,
 					 c->address, c->server, ch->enonce1,
 					 ch->enonce1_len, diff, &instance_id)) {
+		release_channel(c, source);
 		dealloc(ch);
 		memset(&err, 0, sizeof(err));
 		err.request_id = o.request_id;
@@ -1595,6 +1915,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	ensure_lock();
 	mutex_lock(&sv2_lock);
 	if (!client_live_locked(c)) {
+		release_channel_locked(c, source);
 		mutex_unlock(&sv2_lock);
 		stratifier_sv2_close_session(instance_id);
 		mutex_destroy(&ch->publish_lock);
@@ -1602,7 +1923,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 		return NULL;
 	}
 	ch->refs = 2;
-	HASH_ADD(hh, sv2_channels, key, sizeof(ch->key), ch);
+	channel_hash_locked(c, ch);
 	memset(&ok, 0, sizeof(ok));
 	ok.request_id = o.request_id;
 	ok.channel_id = ch_id;
@@ -1620,8 +1941,10 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 
 		ensure_lock();
 		mutex_lock(&sv2_lock);
-		HASH_DEL(sv2_channels, ch);
-		(void)channel_unref_locked(ch);
+		if (ch->source) {
+			channel_unhash_locked(ch);
+			(void)channel_unref_locked(ch);
+		}
 		dead = channel_unref_locked(ch);
 		mutex_unlock(&sv2_lock);
 		if (dead)
@@ -1641,14 +1964,13 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 		  ch_id, c->client_id, instance_id, o.user_identity, diff, ch->extranonce_size);
 
 	/*
-	 * Open*.Success before jobs/targets (see handle_open_standard).
+	 * Open*.Success before jobs (see handle_open_standard).
 	 * Spec: New*MiningJob first after open; Open.Success already has target.
 	 */
 	queue_frame(c->client_id, SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL_SUCCESS,
 		    false, pbuf, plen);
 	/* Extended: first job future for SNPH activation consistency */
-	push_pool_job(ch, true);
-	push_set_target(ch);
+	push_pool_job(ch, instance_id, true, NULL, NULL);
 	channel_put(ch); /* drop open-handler pin; table pin remains */
 	*replylen = 0;
 	return NULL;
@@ -1660,9 +1982,9 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 	struct sv2_set_custom_mining_job req;
 	struct sv2_set_custom_mining_job_success ok;
 	struct sv2_set_custom_mining_job_error err;
-	struct sv2_channel *ch, *tmp, *members[SV2_MAX_CHANNELS_CLIENT];
+	struct sv2_channel *ch, *members[SV2_MAX_CHANNELS_CLIENT];
 	unsigned int nmembers = 0, n;
-	struct sv2_custom_job *cj = NULL;
+	struct sv2_custom_job *cj = NULL, *dead = NULL;
 	uint8_t pbuf[128];
 	size_t plen = 0;
 	uint32_t job_id = 0;
@@ -1692,8 +2014,8 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 	/* Group membership is fixed by channel kind and full extranonce size.
 	 * Take all references together so an error never installs a partial group. */
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->client_id != c->client_id || ch->standard || !ch->instance_id)
+	DL_FOREACH2(c->open_channels, ch, client_next) {
+		if (ch->standard || !ch->instance_id)
 			continue;
 		if (req.channel_id == ch->channel_id || req.channel_id == SV2_EXTENDED_GROUP_ID) {
 			ch->refs++;
@@ -1832,10 +2154,11 @@ static uint8_t *handle_set_custom_mining_job(struct sv2_client *c, const uint8_t
 		ch->job_seq = job_id;
 		ch->work_src = SV2_WORK_CUSTOM;
 		channel_note_job_locked(ch, job_id, wb_id, true, cj, cj->version,
-					ckpool.version_mask != 0);
+					ckpool.version_mask != 0, &dead);
 	}
 	cj = NULL; /* the group slots own the shared material and its token pin */
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 
 	memset(&ok, 0, sizeof(ok));
 	ok.channel_id = err_ch;
@@ -1961,7 +2284,7 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 	struct sv2_submit_shares_extended sub;
 	struct sv2_channel *ch;
 	struct sv2_share_job *job;
-	struct sv2_custom_job *cj_copy = NULL;
+	struct sv2_custom_job *cj = NULL;
 	int64_t instance_id = 0, workbase_id = 0;
 	double ch_diff = 0;
 	uint16_t en_sz = 0;
@@ -1977,72 +2300,70 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 		return NULL;
 
 	ch = channel_find_ref(c->client_id, sub.base.channel_id);
-	if (!ch || ch->standard || !ch->instance_id) {
+	if (!ch || ch->standard) {
 		channel_put(ch);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-channel-id", replylen);
 	}
 
+	/* Read under sv2_lock, as sv2_strat_clear_instance() can zero it */
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	{
+	instance_id = ch->instance_id;
+	if (instance_id) {
 		struct sv2_custom_job *cj_slot = NULL;
 
 		ok_job = channel_lookup_job_locked(ch, sub.base.job_id, &workbase_id,
 						   &is_custom, &cj_slot,
 						   &job_version, &version_rolling, &ch_diff);
-		instance_id = ch->instance_id;
 		en_sz = ch->extranonce_size;
 		en1_len = ch->enonce1_len;
 		if (en1_len > sizeof(en1_snap))
 			en1_len = sizeof(en1_snap);
 		if (en1_len)
 			memcpy(en1_snap, ch->enonce1, en1_len);
-		/* Reject cheap errors before copying a possibly 64 KiB coinbase. */
 		if (ok_job && sub.extranonce_len == en_sz &&
 		    sv2_submit_version_ok(sub.base.version, job_version, version_rolling)) {
+			/* Still charged for the whole job, which the share can
+			 * keep alive after it leaves the ring */
 			if (is_custom && cj_slot)
 				charge += sizeof(*cj_slot) + cj_slot->coinbase_tx_outputs_len;
 			reserved = reserve_share_locked(c, charge);
 		}
+		/* Share the immutable job rather than copying it. Its token
+		 * stays pinned until the last reference to it goes. */
 		if (reserved && is_custom && cj_slot) {
-			cj_copy = ckzalloc(sizeof(*cj_copy));
-			*cj_copy = *cj_slot;
-			cj_copy->refs = 1;
-			cj_copy->token_pinned = sv2_jd_pin_token(cj_copy->token, cj_copy->token_len);
-			if (cj_slot->coinbase_tx_outputs_len) {
-				cj_copy->coinbase_tx_outputs =
-					ckalloc(cj_slot->coinbase_tx_outputs_len);
-				memcpy(cj_copy->coinbase_tx_outputs,
-				       cj_slot->coinbase_tx_outputs,
-				       cj_slot->coinbase_tx_outputs_len);
-			} else
-				cj_copy->coinbase_tx_outputs = NULL;
+			__atomic_add_fetch(&cj_slot->refs, 1, __ATOMIC_RELAXED);
+			cj = cj_slot;
 		}
 	}
 	mutex_unlock(&sv2_lock);
 	channel_put(ch);
 
+	/* Nothing was reserved or copied without an instance */
+	if (!instance_id)
+		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
+					  "invalid-channel-id", replylen);
 	if (!ok_job) {
-		free_custom_job(cj_copy);
+		free_custom_job(cj);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-job-id", replylen);
 	}
 	if (sub.extranonce_len != en_sz) {
-		free_custom_job(cj_copy);
+		free_custom_job(cj);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-extranonce-size", replylen);
 	}
 	if (!sv2_submit_version_ok(sub.base.version, job_version, version_rolling)) {
-		free_custom_job(cj_copy);
+		free_custom_job(cj);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-share", replylen);
 	}
 	if (!reserved)
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "too-many-submissions", replylen);
-	if (is_custom && (!cj_copy || !cj_copy->token_pinned)) {
-		free_custom_job(cj_copy);
+	if (is_custom && (!cj || !cj->token_pinned)) {
+		free_custom_job(cj);
 		release_share(c, charge);
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "invalid-job-id", replylen);
@@ -2068,8 +2389,8 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 	job->en1_len = en1_len;
 	if (en1_len)
 		memcpy(job->en1, en1_snap, en1_len);
-	job->custom = cj_copy;
-	cj_copy = NULL;
+	job->custom = cj;
+	cj = NULL;
 	if (!enqueue_share_job(job))
 		return submit_error_reply(sub.base.channel_id, sub.base.sequence_number,
 					  "internal-error", replylen);
@@ -2077,74 +2398,73 @@ static uint8_t *handle_submit_extended(struct sv2_client *c, const uint8_t *payl
 }
 
 /* Called from connector when client is first accepted — store address/server */
-void sv2_strat_note_client(int64_t client_id, const char *address, int server)
+bool sv2_strat_note_client(int64_t client_id, const char *address, int server)
 {
 	struct sv2_client *c = client_get(client_id, true);
 
 	if (!c)
-		return;
-	if (address)
+		return false;
+	/* Set once, as opens being handled elsewhere may be using them */
+	mutex_lock(&sv2_lock);
+	if (address && !c->address[0]) {
 		snprintf(c->address, sizeof(c->address), "%s", address);
-	c->server = server;
+		c->server = server;
+	}
+	mutex_unlock(&sv2_lock);
 	client_put(c);
+	return true;
 }
 
 double sv2_strat_set_instance_diff(int64_t instance_id, double diff)
 {
-	struct sv2_channel *ch, *tmp;
-	struct sv2_channel **list = NULL;
-	double applied;
-	int n = 0, i;
+	struct sv2_channel *ch;
 
 	if (instance_id < 1 || !isfinite(diff) || diff < 1.0)
 		return diff;
 	diff = clamp_channel_diff(diff);
-	applied = diff;
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->instance_id != instance_id)
-			continue;
+	HASH_FIND(inst_hh, sv2_instances, &instance_id, sizeof(instance_id), ch);
+	if (ch) {
 		ch->diff = diff;
 		ch->refs++;
-		list = ckrealloc(list, (n + 1) * sizeof(*list));
-		list[n++] = ch;
 	}
 	mutex_unlock(&sv2_lock);
+	if (!ch)
+		return diff;
 
-	for (i = 0; i < n; i++) {
-		push_set_target(list[i]);
-		/* push_set_target may raise diff to honour max_target */
-		mutex_lock(&sv2_lock);
-		if (list[i]->diff > applied)
-			applied = list[i]->diff;
-		mutex_unlock(&sv2_lock);
-		channel_put(list[i]);
-	}
-	dealloc(list);
-	LOGINFO("SV2 SetTarget instance %"PRId64" diff %.1f channels=%d",
-		instance_id, applied, n);
-	return applied;
+	push_set_target(ch);
+	/* push_set_target may raise diff to honour max_target */
+	mutex_lock(&sv2_lock);
+	if (ch->diff > diff)
+		diff = ch->diff;
+	mutex_unlock(&sv2_lock);
+	LOGINFO("SV2 SetTarget instance %"PRId64" diff %.1f ch %u client %"PRId64,
+		instance_id, diff, ch->channel_id, ch->client_id);
+	channel_put(ch);
+	return diff;
 }
 
 void sv2_strat_clear_instance(int64_t instance_id)
 {
-	struct sv2_channel *ch, *tmp;
+	struct sv2_custom_job *dead = NULL;
+	struct sv2_channel *ch;
 
 	if (instance_id < 1)
 		return;
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->instance_id == instance_id) {
-			LOGINFO("SV2 clear instance %"PRId64" from ch %u client %"PRId64,
-				instance_id, ch->channel_id, ch->client_id);
-			ch->instance_id = 0;
-			channel_clear_custom_locked(ch);
-		}
+	HASH_FIND(inst_hh, sv2_instances, &instance_id, sizeof(instance_id), ch);
+	if (ch) {
+		LOGINFO("SV2 clear instance %"PRId64" from ch %u client %"PRId64,
+			instance_id, ch->channel_id, ch->client_id);
+		HASH_DELETE(inst_hh, sv2_instances, ch);
+		ch->instance_id = 0;
+		channel_clear_custom_locked(ch, &dead);
 	}
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 }
 
 /*
@@ -2156,14 +2476,20 @@ static void close_channels(int64_t client_id, uint32_t channel_id)
 	bool group = channel_id == SV2_STANDARD_GROUP_ID ||
 		     channel_id == SV2_EXTENDED_GROUP_ID;
 	struct sv2_channel *ch, *tmp, *dead, **to_free = NULL;
-	int nfree = 0, niids = 0, i;
+	int nfree = 0, niids = 0, nclosed = 0, i;
 	int64_t *iids = NULL;
+	struct sv2_client *c;
+	bool none_left;
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
-	HASH_ITER(hh, sv2_channels, ch, tmp) {
-		if (ch->client_id != client_id)
-			continue;
+	HASH_FIND_I64(sv2_clients, &client_id, c);
+	if (!c) {
+		mutex_unlock(&sv2_lock);
+		return;
+	}
+	/* Bounded by SV2_MAX_CHANNELS_CLIENT */
+	DL_FOREACH_SAFE2(c->open_channels, ch, tmp, client_next) {
 		if (group ? ch->standard != (channel_id == SV2_STANDARD_GROUP_ID) :
 		    ch->channel_id != channel_id)
 			continue;
@@ -2171,20 +2497,207 @@ static void close_channels(int64_t client_id, uint32_t channel_id)
 			iids = ckrealloc(iids, (niids + 1) * sizeof(*iids));
 			iids[niids++] = ch->instance_id;
 		}
-		HASH_DEL(sv2_channels, ch);
+		channel_unhash_locked(ch);
+		nclosed++;
 		dead = channel_unref_locked(ch);
 		if (dead) {
 			to_free = ckrealloc(to_free, (nfree + 1) * sizeof(*to_free));
 			to_free[nfree++] = dead;
 		}
 	}
+	none_left = nclosed && !c->open_channels;
 	mutex_unlock(&sv2_lock);
+	/* Otherwise a connection left without channels is never reaped */
+	if (none_left)
+		connector_sv2_no_channels(client_id);
 	for (i = 0; i < nfree; i++)
 		channel_finish_free(to_free[i]);
 	dealloc(to_free);
 	for (i = 0; i < niids; i++)
 		stratifier_sv2_close_session(iids[i]);
 	dealloc(iids);
+}
+
+/* Whether this connection has any channels open. A connection whose last
+ * channel closes as it opens another can be told it has none left after the
+ * new one opened, so this settles it before such a connection is reaped. */
+bool sv2_strat_has_channel(int64_t client_id)
+{
+	struct sv2_client *c;
+	bool ret = false;
+
+	ensure_lock();
+	mutex_lock(&sv2_lock);
+	HASH_FIND_I64(sv2_clients, &client_id, c);
+	if (c)
+		ret = c->open_channels != NULL;
+	mutex_unlock(&sv2_lock);
+	return ret;
+}
+
+/* Tell the client the channel of this session is closing, as it has gone
+ * without shares for longer than dropidle allows, and close it (spec 5.3.9) */
+void sv2_strat_close_idle(int64_t instance_id)
+{
+	struct sv2_close_channel cc;
+	struct sv2_channel *ch;
+	int64_t client_id = 0;
+	uint8_t pbuf[64];
+	size_t plen = 0;
+
+	if (instance_id < 1)
+		return;
+	ensure_lock();
+	mutex_lock(&sv2_lock);
+	HASH_FIND(inst_hh, sv2_instances, &instance_id, sizeof(instance_id), ch);
+	if (ch) {
+		client_id = ch->client_id;
+		memset(&cc, 0, sizeof(cc));
+		cc.channel_id = ch->channel_id;
+	}
+	mutex_unlock(&sv2_lock);
+	if (!client_id)
+		return;
+	LOGNOTICE("SV2 closing idle channel %u client %"PRId64" instance %"PRId64,
+		  cc.channel_id, client_id, instance_id);
+	snprintf(cc.reason_code, sizeof(cc.reason_code), "idle");
+	if (sv2_encode_close_channel(pbuf, sizeof(pbuf), &plen, &cc))
+		queue_frame(client_id, SV2_MSG_CLOSE_CHANNEL, true, pbuf, plen);
+	close_channels(client_id, cc.channel_id);
+}
+
+static uint8_t *handle_open(struct sv2_client *c, uint8_t msg_type,
+			    const uint8_t *payload, uint32_t len, size_t *replylen)
+{
+	if (msg_type == SV2_MSG_OPEN_STANDARD_MINING_CHANNEL)
+		return handle_open_standard(c, payload, len, replylen);
+	return handle_open_extended(c, payload, len, replylen);
+}
+
+/* A channel open that has to wait for bitcoind to validate its address */
+struct sv2_deferred_open {
+	struct sv2_client *c; /* Holds a ref */
+	struct sv2_source *source; /* Charged for this */
+	uint8_t msg_type;
+	uint32_t len;
+	uint8_t payload[];
+};
+
+static ckmsgq_t *sv2_openq;
+static pthread_once_t sv2_openq_once = PTHREAD_ONCE_INIT;
+
+static void deferred_open_process(struct sv2_deferred_open *d)
+{
+	struct sv2_client *c = d->c;
+	uint8_t *reply = NULL;
+	size_t replylen = 0;
+	bool live;
+
+	mutex_lock(&sv2_lock);
+	live = client_live_locked(c);
+	mutex_unlock(&sv2_lock);
+	/* The client may have left while this was queued. If it leaves from
+	 * here on, the open handler checks again before adding the channel. */
+	if (live)
+		reply = handle_open(c, d->msg_type, d->payload, d->len, &replylen);
+	if (reply && replylen)
+		connector_sv2_send_plain(c->client_id, reply, replylen);
+	else
+		dealloc(reply);
+
+	mutex_lock(&sv2_lock);
+	sv2_deferred_opens--;
+	d->source->deferred--;
+	source_put_locked(d->source);
+	client_unref_locked(c);
+	mutex_unlock(&sv2_lock);
+	dealloc(d);
+}
+
+/* One thread, as bitcoind validates one address at a time for us anyway */
+static void sv2_openq_init(void)
+{
+	sv2_openq = create_ckmsgq("sv2open", (const void *)deferred_open_process);
+}
+
+/*
+ * Opening a channel for an account we don't know yet means asking bitcoind to
+ * validate its address, which can block for up to RPC_TIMEOUT. The threads
+ * frames are handled on also read from every other client, SV1 included, so
+ * open those on a thread of their own. Accounts we do know are opened straight
+ * away and so never wait behind ones we don't. This can let an open overtake an
+ * earlier one, which is why they carry a request_id. Returns false if the open
+ * doesn't need to wait, otherwise any reply to send now is in *reply.
+ */
+static bool defer_open(struct sv2_client *c, uint8_t msg_type, const uint8_t *payload,
+		       uint32_t len, uint8_t **reply, size_t *replylen)
+{
+	struct sv2_open_standard_channel std;
+	struct sv2_open_extended_channel ext;
+	struct sv2_open_channel_error err;
+	struct sv2_deferred_open *d;
+	struct sv2_source *source;
+	const char *identity;
+	uint8_t pbuf[128];
+	size_t plen = 0;
+	uint32_t request_id;
+	bool full;
+
+	/* Anything that will be refused regardless doesn't need to wait */
+	if (!c->setup_ok)
+		return false;
+	if (msg_type == SV2_MSG_OPEN_STANDARD_MINING_CHANNEL) {
+		if (!sv2_decode_open_standard_channel(payload, len, &std))
+			return false;
+		identity = std.user_identity;
+		request_id = std.request_id;
+	} else {
+		if ((c->flags & SV2_FLAG_REQUIRES_STANDARD_JOBS) ||
+		    !sv2_decode_open_extended_channel(payload, len, &ext))
+			return false;
+		identity = ext.user_identity;
+		request_id = ext.request_id;
+	}
+	if (workername_error(identity) || stratifier_sv2_identity_resolved(identity))
+		return false;
+
+	/* It has been decoded so anything past the largest message is junk */
+	if (len > SV2_MAX_OPEN_PAYLOAD)
+		len = SV2_MAX_OPEN_PAYLOAD;
+	pthread_once(&sv2_openq_once, sv2_openq_init);
+
+	mutex_lock(&sv2_lock);
+	source = source_get_locked(c);
+	full = source->deferred >= SV2_MAX_DEFERRED_SOURCE ||
+	       sv2_deferred_opens >= SV2_MAX_DEFERRED_GLOBAL;
+	if (!full) {
+		source->deferred++;
+		sv2_deferred_opens++;
+		c->refs++;
+	}
+	source_put_locked(source);
+	mutex_unlock(&sv2_lock);
+
+	if (unlikely(full)) {
+		LOGINFO("SV2 client %"PRId64" %s refused a channel, too many waiting on address checks",
+			c->client_id, c->address);
+		memset(&err, 0, sizeof(err));
+		err.request_id = request_id;
+		snprintf(err.error_code, sizeof(err.error_code), "channel-limit-reached");
+		if (sv2_encode_open_channel_error(pbuf, sizeof(pbuf), &plen, &err))
+			*reply = reply_frame(SV2_MSG_OPEN_MINING_CHANNEL_ERROR, false,
+					     pbuf, plen, replylen);
+		return true;
+	}
+
+	d = ckalloc(sizeof(*d) + len);
+	d->c = c;
+	d->source = source;
+	d->msg_type = msg_type;
+	d->len = len;
+	memcpy(d->payload, payload, len);
+	ckmsgq_add(sv2_openq, d);
+	return true;
 }
 
 uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
@@ -2222,10 +2735,9 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 		ret = handle_setup(c, payload, plen, replylen);
 		break;
 	case SV2_MSG_OPEN_STANDARD_MINING_CHANNEL:
-		ret = handle_open_standard(c, payload, plen, replylen);
-		break;
 	case SV2_MSG_OPEN_EXTENDED_MINING_CHANNEL:
-		ret = handle_open_extended(c, payload, plen, replylen);
+		if (!defer_open(c, fr.msg_type, payload, plen, &ret, replylen))
+			ret = handle_open(c, fr.msg_type, payload, plen, replylen);
 		break;
 	case SV2_MSG_SUBMIT_SHARES_STANDARD:
 		ret = handle_submit_standard(c, payload, plen, replylen);
@@ -2244,6 +2756,7 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 		const uint8_t *p = payload, *end = payload + plen;
 		struct sv2_channel *ch;
 		struct sv2_update_channel_error uerr;
+		int64_t instance_id = 0;
 		double new_diff;
 		uint8_t ebuf[64];
 		size_t elen = 0;
@@ -2269,7 +2782,14 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 			break;
 		}
 		ch = channel_find_ref(client_id, ch_id);
-		if (!ch || !ch->instance_id) {
+		/* Read under sv2_lock, as sv2_strat_clear_instance() can zero it */
+		if (ch) {
+			ensure_lock();
+			mutex_lock(&sv2_lock);
+			instance_id = ch->instance_id;
+			mutex_unlock(&sv2_lock);
+		}
+		if (!ch || !instance_id) {
 			channel_put(ch);
 			memset(&uerr, 0, sizeof(uerr));
 			uerr.channel_id = ch_id;
@@ -2323,7 +2843,7 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 				mutex_lock(&sv2_lock);
 				applied = ch->diff;
 				mutex_unlock(&sv2_lock);
-				stratifier_sv2_set_diff(ch->instance_id, applied);
+				stratifier_sv2_set_diff(instance_id, applied);
 				LOGNOTICE("SV2 UpdateChannel ch=%u client %"PRId64
 					  " hr=%.0f diff=%.1f (was %.1f)",
 					  ch_id, client_id, (double)nom_hr,
@@ -2341,8 +2861,7 @@ uint8_t *sv2_strat_handle_frame(int64_t client_id, const uint8_t *frame,
 					mutex_lock(&sv2_lock);
 					applied = ch->diff;
 					mutex_unlock(&sv2_lock);
-					stratifier_sv2_set_diff(ch->instance_id,
-								applied);
+					stratifier_sv2_set_diff(instance_id, applied);
 				}
 				LOGDEBUG("SV2 UpdateChannel ch=%u client %"PRId64
 					 " hr=%.0f keeping vardiff %.1f (hint %.1f)",
@@ -2374,6 +2893,11 @@ void sv2_strat_on_work_update(bool clean)
 {
 	struct sv2_channel *ch, *tmp;
 	struct sv2_channel **list = NULL;
+	struct sv2_custom_job *dead = NULL;
+	struct sv2_work_snap base;
+	void *wbref = NULL;
+	bool have_base = false;
+	int64_t *iids = NULL;
 	struct sv2_client *cl;
 	int n = 0, i;
 	uint8_t tip_prev[32];
@@ -2401,6 +2925,10 @@ void sv2_strat_on_work_update(bool clean)
 
 	ensure_lock();
 	mutex_lock(&sv2_lock);
+	if (HASH_COUNT(sv2_channels)) {
+		list = ckalloc(HASH_COUNT(sv2_channels) * sizeof(*list));
+		iids = ckalloc(HASH_COUNT(sv2_channels) * sizeof(*iids));
+	}
 	HASH_ITER(hh, sv2_channels, ch, tmp) {
 		bool work_selection = false;
 
@@ -2409,7 +2937,7 @@ void sv2_strat_on_work_update(bool clean)
 			work_selection = true;
 
 		if (tip_changed)
-			channel_clear_custom_locked(ch);
+			channel_clear_custom_locked(ch, &dead);
 
 		/*
 		 * Work-selection / JD clients own templates via SetCustomMiningJob,
@@ -2425,12 +2953,16 @@ void sv2_strat_on_work_update(bool clean)
 		 */
 		if (work_selection && !tip_changed)
 			continue;
+		/* Its session was cleared, so there's no work to send */
+		if (!ch->instance_id)
+			continue;
 
 		ch->refs++;
-		list = ckrealloc(list, (n + 1) * sizeof(*list));
+		iids[n] = ch->instance_id;
 		list[n++] = ch;
 	}
 	mutex_unlock(&sv2_lock);
+	free_dead_custom_jobs(dead);
 
 	/*
 	 * Future job + SetNewPrevHash only on a real tip change. SNPH
@@ -2441,12 +2973,17 @@ void sv2_strat_on_work_update(bool clean)
 	 * refreshes send an immediate job (min_ntime set) which continues
 	 * against the last SetNewPrevHash context without a flush.
 	 */
+	/* What every channel's work has in common is taken once for all */
+	if (n && stratifier_sv2_get_base(&base, &wbref))
+		have_base = true;
 	for (i = 0; i < n; i++) {
-		if (list[i]->instance_id)
-			push_pool_job(list[i], tip_changed);
+		push_pool_job(list[i], iids[i], tip_changed, have_base ? &base : NULL, wbref);
 		channel_put(list[i]);
 	}
+	if (have_base)
+		stratifier_sv2_put_base(wbref);
 	dealloc(list);
+	dealloc(iids);
 }
 
 /* Connected client/channel gauges for pool.status (one JSON object line). */
