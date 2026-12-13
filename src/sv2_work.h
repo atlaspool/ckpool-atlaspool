@@ -63,7 +63,8 @@ bool stratifier_sv2_identity_resolved(const char *user_identity);
 bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 				 const char *user_identity, const char *address,
 				 int server, const uint8_t *enonce1, int enonce1_len,
-				 double diff, int64_t *out_instance_id);
+				 double diff, const char *useragent,
+				 int64_t *out_instance_id);
 
 /* Tear down stratum instance created for SV2. */
 void stratifier_sv2_close_session(int64_t instance_id);

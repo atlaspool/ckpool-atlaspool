@@ -235,6 +235,8 @@ struct worker_instance {
 	 * for this worker, for analytics/support. Updated on every connection
 	 * (not just the first) so it tracks firmware upgrades. */
 	char *useragent;
+	/* ATLASPOOL: protocol of the most recent connection (true = SV2) */
+	bool sv2;
 
 	bool idle;
 	bool notified_idle;
@@ -5674,6 +5676,8 @@ static yyjson_mut_val *clientinfo(yyjson_mut_doc *doc, const stratum_instance_t 
 	yyjson_mut_obj_add_bool(doc, val, "authorised", client->authorised);
 	yyjson_mut_obj_add_bool(doc, val, "idle", client->idle);
 	yyjson_mut_obj_add_strcpy(doc, val, "useragent", client->useragent ? client->useragent : "");
+	/* ATLASPOOL: protocol in use */
+	yyjson_mut_obj_add_str(doc, val, "protocol", client->sv2 ? "sv2" : "sv1");
 	yyjson_mut_obj_add_strcpy(doc, val, "workername", client->workername ? client->workername : "");
 	yyjson_mut_obj_add_int(doc, val, "userid", client->user_id);
 	yyjson_mut_obj_add_int(doc, val, "server", client->server);
@@ -7025,6 +7029,7 @@ retry:
 		free(worker->useragent);
 		worker->useragent = strdup(client->useragent);
 	}
+	worker->sv2 = client->sv2; /* ATLASPOOL: protocol field */
 	DL_APPEND2(user->clients, client, user_prev, user_next);
 	__inc_worker(sdata,user, worker);
 	ck_wunlock(&sdata->instance_lock);
@@ -8093,7 +8098,7 @@ bool stratifier_sv2_identity_resolved(const char *user_identity)
 bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 				 const char *user_identity, const char *address,
 				 int server, const uint8_t *enonce1, int enonce1_len,
-				 double diff, int64_t *out_instance_id)
+				 double diff, const char *useragent, int64_t *out_instance_id)
 {
 	const char *user_error = NULL;
 	sdata_t *sdata = ckpool.sdata;
@@ -8117,7 +8122,9 @@ bool stratifier_sv2_open_session(int64_t connector_id, uint32_t channel_id,
 
 	client->subscribed = true;
 	client->sv2 = true;
-	client->useragent = strdup("sv2");
+	/* ATLASPOOL: user-agent from the SV2 SetupConnection strings (see
+	 * sv2_strat.c), "sv2" when none. */
+	client->useragent = strdup(useragent && *useragent ? useragent : "sv2");
 	/* Round up so advertised target (from double diff) is never stricter
 	 * than the integer share threshold. */
 	client->diff = client->old_diff = sane_diff_int64(diff);
@@ -11265,7 +11272,7 @@ static void *statsupdate(void __maybe_unused *arg)
 
 				/* ATLASPOOL: include the worker's user-agent (miner
 				 * software) in worker stats for analytics/support. */
-				wval = yyjson_mut_pack_val(doc, "{ss,ss,ss,ss,ss,ss,ss,sI,sI,sf,sI}",
+				wval = yyjson_mut_pack_val(doc, "{ss,ss,ss,ss,ss,ss,ss,sI,sI,sf,sI,ss}",
 					"workername", worker->workername,
 					"useragent", worker->useragent ? worker->useragent : "",
 					"hashrate1m", suffix1,
@@ -11276,7 +11283,8 @@ static void *statsupdate(void __maybe_unused *arg)
 				        "lastshare", worker->last_share.tv_sec,
 					"shares", worker->shares,
 					"bestshare", worker->best_diff,
-					"bestever", worker->best_ever);
+					"bestever", worker->best_ever,
+					"protocol", worker->sv2 ? "sv2" : "sv1");
 				yyjson_mut_arr_append(workers_arr, wval);
 			}
 

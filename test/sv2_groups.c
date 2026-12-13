@@ -180,7 +180,8 @@ bool stratifier_sv2_open_session(int64_t __maybe_unused connector_id,
 		uint32_t __maybe_unused channel_id, const char __maybe_unused *user_identity,
 		const char __maybe_unused *address, int __maybe_unused server,
 		const uint8_t __maybe_unused *enonce1, int __maybe_unused enonce1_len,
-		double __maybe_unused diff, int64_t *out_instance_id)
+		double __maybe_unused diff, const char __maybe_unused *useragent,
+		int64_t *out_instance_id)
 {
 	session_open_calls++;
 	if (fail_open)

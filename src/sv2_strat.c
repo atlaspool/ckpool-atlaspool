@@ -57,6 +57,8 @@ struct sv2_source {
 	unsigned int deferred;
 };
 
+/* ATLASPOOL: cap on the user-agent built from SetupConnection strings */
+#define SV2_USERAGENT_MAX 128
 struct sv2_client {
 	UT_hash_handle hh;
 	int64_t client_id;
@@ -66,6 +68,9 @@ struct sv2_client {
 	size_t queued_share_bytes;
 	bool setup_ok;
 	uint32_t flags;
+	/* ATLASPOOL: sanitized vendor[/hardware_version[/firmware]] from
+	 * SetupConnection, used as the user-agent of every channel. */
+	char useragent[SV2_USERAGENT_MAX + 1];
 	uint32_t next_channel_id;
 	char address[INET6_ADDRSTRLEN];
 	int server;
@@ -1299,6 +1304,96 @@ static void push_set_target(struct sv2_channel *ch)
 	mutex_unlock(&ch->publish_lock);
 }
 
+/* ATLASPOOL: append src to out (size outsz, current length *olen) replacing
+ * control bytes, 0x7f and invalid UTF-8 with '?'. Stops, at a UTF-8 character
+ * boundary, once the string would exceed SV2_USERAGENT_MAX bytes. Returns
+ * false when truncated. */
+static bool sv2_ua_append(char *out, size_t *olen, const char *src)
+{
+	const unsigned char *s = (const unsigned char *)src;
+	size_t cap = SV2_USERAGENT_MAX;
+
+	while (*s) {
+		unsigned char b = *s;
+		int n = 1;
+		bool valid = true;
+
+		if (b < 0x20 || b == 0x7f) {
+			valid = false;
+		} else if (b >= 0x80) {
+			uint32_t cp;
+			int i;
+
+			if (b >= 0xc2 && b <= 0xdf) {
+				n = 2;
+				cp = b & 0x1f;
+			} else if (b >= 0xe0 && b <= 0xef) {
+				n = 3;
+				cp = b & 0x0f;
+			} else if (b >= 0xf0 && b <= 0xf4) {
+				n = 4;
+				cp = b & 0x07;
+			} else {
+				n = 0;
+				cp = 0;
+			}
+			if (!n) {
+				valid = false;
+				n = 1;
+			} else {
+				for (i = 1; i < n; i++) {
+					if ((s[i] & 0xc0) != 0x80) {
+						valid = false;
+						break;
+					}
+					cp = (cp << 6) | (s[i] & 0x3f);
+				}
+				if (valid && ((n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
+					      cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)))
+					valid = false;
+				if (!valid)
+					n = 1;
+			}
+		}
+		if (*olen + n > cap)
+			return false;
+		if (valid)
+			memcpy(out + *olen, s, n);
+		else
+			out[*olen] = '?';
+		*olen += n;
+		s += n;
+	}
+	return true;
+}
+
+/* ATLASPOOL: build "vendor[/hardware_version[/firmware]]" from the untrusted
+ * SetupConnection strings, dropping empty parts. Falls back to "sv2" when the
+ * vendor is empty. device_id is deliberately not used. */
+static void sv2_build_useragent(const struct sv2_setup_connection *sc, char *out)
+{
+	const char *parts[3] = { sc->vendor, sc->hardware_version, sc->firmware };
+	size_t olen = 0;
+	int i;
+
+	if (!sc->vendor[0]) {
+		strcpy(out, "sv2");
+		return;
+	}
+	for (i = 0; i < 3; i++) {
+		if (!parts[i][0])
+			continue;
+		if (olen) {
+			if (olen + 1 > SV2_USERAGENT_MAX)
+				break;
+			out[olen++] = '/';
+		}
+		if (!sv2_ua_append(out, &olen, parts[i]))
+			break;
+	}
+	out[olen] = '\0';
+}
+
 static uint8_t *handle_setup(struct sv2_client *c, const uint8_t *payload,
 			     uint32_t len, size_t *replylen)
 {
@@ -1364,6 +1459,7 @@ static uint8_t *handle_setup(struct sv2_client *c, const uint8_t *payload,
 	mutex_lock(&sv2_lock);
 	c->setup_ok = true;
 	c->flags = sc.flags;
+	sv2_build_useragent(&sc, c->useragent);
 	mutex_unlock(&sv2_lock);
 	memset(&ok, 0, sizeof(ok));
 	ok.used_version = 2;
@@ -1397,6 +1493,7 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	struct sv2_open_standard_channel_success ok;
 	struct sv2_open_channel_error err;
 	struct sv2_channel *ch;
+	char ua[SV2_USERAGENT_MAX + 1];
 	uint8_t pbuf[128];
 	size_t plen = 0;
 	uint32_t ch_id;
@@ -1450,10 +1547,13 @@ static uint8_t *handle_open_standard(struct sv2_client *c, const uint8_t *payloa
 	ch->extranonce_size = 0;
 	snprintf(ch->user_identity, sizeof(ch->user_identity), "%s", o.user_identity);
 	chan_key_init(&ch->key, c->client_id, ch_id);
-
+	/* ATLASPOOL: connection-level user-agent for this channel's session */
+	mutex_lock(&sv2_lock);
+	snprintf(ua, sizeof(ua), "%s", c->useragent);
+	mutex_unlock(&sv2_lock);
 	if (!stratifier_sv2_open_session(c->client_id, ch_id, o.user_identity,
 					 c->address, c->server, ch->enonce1,
-					 ch->enonce1_len, diff, &instance_id)) {
+					 ch->enonce1_len, diff, ua, &instance_id)) {
 		release_channel(c, source);
 		dealloc(ch);
 		memset(&err, 0, sizeof(err));
@@ -1814,6 +1914,7 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	struct sv2_open_extended_channel_success ok;
 	struct sv2_open_channel_error err;
 	struct sv2_channel *ch;
+	char ua[SV2_USERAGENT_MAX + 1];
 	uint8_t pbuf[128];
 	size_t plen = 0;
 	uint32_t ch_id;
@@ -1894,10 +1995,13 @@ static uint8_t *handle_open_extended(struct sv2_client *c, const uint8_t *payloa
 	assign_enonce1(ch, c->client_id, ch_id);
 	snprintf(ch->user_identity, sizeof(ch->user_identity), "%s", o.user_identity);
 	chan_key_init(&ch->key, c->client_id, ch_id);
-
+	/* ATLASPOOL: connection-level user-agent for this channel's session */
+	mutex_lock(&sv2_lock);
+	snprintf(ua, sizeof(ua), "%s", c->useragent);
+	mutex_unlock(&sv2_lock);
 	if (!stratifier_sv2_open_session(c->client_id, ch_id, o.user_identity,
 					 c->address, c->server, ch->enonce1,
-					 ch->enonce1_len, diff, &instance_id)) {
+					 ch->enonce1_len, diff, ua, &instance_id)) {
 		release_channel(c, source);
 		dealloc(ch);
 		memset(&err, 0, sizeof(err));
