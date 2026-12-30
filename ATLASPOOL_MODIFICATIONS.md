@@ -39,6 +39,7 @@ Find them all with `git grep ATLASPOOL`.
 | `highdiffmin` | `1000000` | Minimum difficulty on high-difficulty ports |
 
 Environment variable: `CKPOOL_DEFER_CLEANUP` (default on).
+Environment variable: `CKPOOL_EARLYTIME=1` (default off) enables extra per-block timing log lines for diagnostics. It does not change behavior.
 
 ## Build
 
